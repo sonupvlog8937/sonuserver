@@ -1,5 +1,5 @@
 import { Router } from 'express'
-import {addReview, approveWalletRequest, authWithGoogle, authWithPhoneController, changePasswordController, createSellerByAdminController, createWalletRequest, deleteMultiple, deleteUser, forgotPasswordController, getAllReviews, getAllUsers, getCommissionOverview, getReviews, getSellerStoreProfile, loginUserController, sendPhoneLoginOtpController, verifyPhoneLoginOtpController, completePhoneLoginController, sendRegisterPhoneOtpController, verifyRegisterPhoneOtpController, logoutController, refreshToken, registerUserController, removeImageFromCloudinary, resetpassword, resendOtpController, updateUserAccessByAdminController, updateUserDetails, updateOwnPassword, upsertSellerStoreProfile, userAvatarController, userDetails, verifyEmailController, verifyForgotPasswordOtp, registerSellerController, deleteMyAccount, sendLoginOtpController, verifyLoginOtpController, sendRegisterOtpController, verifyRegisterOtpController} from '../controllers/user.controller.js';
+import {addReview, approveWalletRequest, authWithGoogle, authWithPhoneController, changePasswordController, createSellerByAdminController, createWalletRequest, deleteMultiple, deleteUser, forgotPasswordController, getAllReviews, getAllUsers, getCommissionOverview, getWalletSellersController, getReviews, getSellerStoreProfile, loginUserController, sendPhoneLoginOtpController, verifyPhoneLoginOtpController, completePhoneLoginController, sendRegisterPhoneOtpController, verifyRegisterPhoneOtpController, logoutController, refreshToken, registerUserController, removeImageFromCloudinary, resetpassword, resendOtpController, updateUserAccessByAdminController, updateUserDetails, updateOwnPassword, upsertSellerStoreProfile, userAvatarController, userDetails, verifyEmailController, verifyForgotPasswordOtp, registerSellerController, deleteMyAccount, sendLoginOtpController, verifyLoginOtpController, sendRegisterOtpController, verifyRegisterOtpController} from '../controllers/user.controller.js';
 import {
   getQuickCommerceOutlet,
   updateQuickCommerceOutlet,
@@ -10,7 +10,7 @@ import auth from '../middlewares/auth.js';
 import authorizeRole from '../middlewares/authorizeRole.js';
 
 // Seller role constants for authorization
-const ALL_SELLER_ROLES = ['SELLER', 'GROCERY_SELLER', 'RESTAURANT_SELLER', 'FASHION_SELLER', 'ELECTRONICS_SELLER', 'MEDICAL_SELLER', 'BEAUTY_SELLER', 'HOME_KITCHEN_SELLER', 'GIFTS_TOYS_SELLER', 'BOOKS_STATIONERY_SELLER', 'JEWELLERY_SELLER', 'HARDWARE_SELLER', 'AUTOMOBILE_SELLER'];
+const ALL_SELLER_ROLES = ['SELLER', 'MARKET_SELLER', 'GROCERY_SELLER', 'RESTAURANT_SELLER', 'FASHION_SELLER', 'ELECTRONICS_SELLER', 'MEDICAL_SELLER', 'BEAUTY_SELLER', 'HOME_KITCHEN_SELLER', 'GIFTS_TOYS_SELLER', 'BOOKS_STATIONERY_SELLER', 'JEWELLERY_SELLER', 'HARDWARE_SELLER', 'AUTOMOBILE_SELLER'];
 
 // GoMarket shop sellers (all except restaurant - they have different menu structure)
 const GO_MARKET_SHOP_SELLERS = ['GROCERY_SELLER', 'FASHION_SELLER', 'ELECTRONICS_SELLER', 'MEDICAL_SELLER', 'BEAUTY_SELLER', 'HOME_KITCHEN_SELLER', 'GIFTS_TOYS_SELLER', 'BOOKS_STATIONERY_SELLER', 'JEWELLERY_SELLER', 'HARDWARE_SELLER', 'AUTOMOBILE_SELLER'];
@@ -68,6 +68,7 @@ userRouter.get('/wallet/overview',auth,authorizeRole('ADMIN',...ALL_SELLER_ROLES
 userRouter.get('/seller/commission',auth,authorizeRole(...ALL_SELLER_ROLES),getCommissionOverview);
 userRouter.post('/wallet/request',auth,authorizeRole(...ALL_SELLER_ROLES),createWalletRequest);
 userRouter.put('/wallet/request/approve',auth,authorizeRole('ADMIN'),approveWalletRequest);
+userRouter.get('/wallet/sellers',auth,authorizeRole('ADMIN'),getWalletSellersController);
 userRouter.post('/register-seller', registerSellerController);
 
 export default userRouter

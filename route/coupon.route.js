@@ -17,7 +17,7 @@ const GO_MARKET_SHOP_SELLERS = [
   "BEAUTY_SELLER", "HOME_KITCHEN_SELLER", "GIFTS_TOYS_SELLER",
   "BOOKS_STATIONERY_SELLER", "JEWELLERY_SELLER", "HARDWARE_SELLER", "AUTOMOBILE_SELLER"
 ];
-const sellerRoles = authorizeRole(...GO_MARKET_SHOP_SELLERS, "RESTAURANT_SELLER");
+const sellerRoles = authorizeRole("MARKET_SELLER", ...GO_MARKET_SHOP_SELLERS, "RESTAURANT_SELLER");
 
 couponRouter.get("/active", getActiveCouponsController);
 couponRouter.post("/validate", validateCouponController);
