@@ -1,10 +1,11 @@
 import CouponModel from "../models/coupon.model.js";
+import UserModel from "../models/user.model.js";
 import {
   getSellerGroceryShop,
   getSellerRestaurant,
 } from "../utils/goMarketSellerCatalog.js";
 
-const SELLER_ROLES = ["GROCERY_SELLER", "RESTAURANT_SELLER", "FASHION_SELLER", "ELECTRONICS_SELLER", "MEDICAL_SELLER", "BEAUTY_SELLER", "HOME_KITCHEN_SELLER", "GIFTS_TOYS_SELLER", "BOOKS_STATIONERY_SELLER", "JEWELLERY_SELLER", "HARDWARE_SELLER", "AUTOMOBILE_SELLER"];
+const SELLER_ROLES = ["MARKET_SELLER", "GROCERY_SELLER", "RESTAURANT_SELLER", "FASHION_SELLER", "ELECTRONICS_SELLER", "MEDICAL_SELLER", "BEAUTY_SELLER", "HOME_KITCHEN_SELLER", "GIFTS_TOYS_SELLER", "BOOKS_STATIONERY_SELLER", "JEWELLERY_SELLER", "HARDWARE_SELLER", "AUTOMOBILE_SELLER"];
 
 const isCouponLive = (coupon) => {
   const now = new Date();
@@ -45,14 +46,18 @@ const publicCouponQuery = (request) => {
   const query = { isActive: true };
   const scopes = [
     { audience: "global" },
-    // Admin coupons with no shop/restaurant binding should appear on checkout
-    { shopId: null, restaurantId: null },
+    // Admin coupons with no shop/restaurant/market binding should appear on checkout
+    { shopId: null, restaurantId: null, marketId: null },
   ];
 
   if (audience === "grocery") scopes.push({ audience: "grocery" });
   if (audience === "restaurant") scopes.push({ audience: "restaurant" });
   if (request.query?.shopId) scopes.push({ shopId: request.query.shopId });
   if (request.query?.restaurantId) scopes.push({ restaurantId: request.query.restaurantId });
+  if (request.query?.marketId) scopes.push({ marketId: request.query.marketId });
+  if (request.query?.marketIds) {
+    String(request.query.marketIds).split(",").filter(Boolean).forEach((id) => scopes.push({ marketId: id }));
+  }
   if (request.query?.productId) scopes.push({ productIds: request.query.productId });
   if (request.query?.restaurantItemId) scopes.push({ restaurantItemIds: request.query.restaurantItemId });
 
@@ -84,7 +89,15 @@ const sellerScope = async (request) => {
   };
   
   const userRole = request.currentUser?.role;
-  
+
+  // MARKET_SELLER: coupons scoped to their single assigned market
+  if (userRole === "MARKET_SELLER") {
+    const me = await UserModel.findById(request.userId).select("sellerMarketId storeProfile.marketId").lean();
+    const marketId = me?.sellerMarketId || me?.storeProfile?.marketId || null;
+    if (!marketId) throw Object.assign(new Error("No market assigned to this seller"), { statusCode: 400 });
+    return { audience: "market", marketId, shopId: null, restaurantId: null, createdBy: request.userId };
+  }
+
   // Handle restaurant seller
   if (userRole === "RESTAURANT_SELLER") {
     const restaurant = await getSellerRestaurant(request.userId, request.currentUser?.email);
@@ -142,9 +155,14 @@ export const getActiveCouponsController = async (request, response) => {
 
 export const validateCouponController = async (request, response) => {
   try {
-    const { code = "", orderAmount = 0, orderTotal = 0, shopId, restaurantId, productId, restaurantItemId } = request.body || {};
+    const { code = "", orderAmount = 0, orderTotal = 0, shopId, restaurantId, productId, restaurantItemId, marketId, marketIds } = request.body || {};
     const normalizedCode = String(code).trim().toUpperCase();
     const totalAmount = Number(orderTotal || orderAmount || 0);
+    // Markets touched by the cart (MARKET_SELLER coupons are market-scoped)
+    const cartMarketIds = [
+      ...(marketId ? [marketId] : []),
+      ...(Array.isArray(marketIds) ? marketIds : []),
+    ].map((id) => String(id?._id || id));
 
     if (!normalizedCode) {
       return response.status(400).json({ success: false, error: true, message: "Coupon code is required" });
@@ -159,6 +177,7 @@ export const validateCouponController = async (request, response) => {
     const isUnscopedAdminCoupon =
       !coupon.shopId &&
       !coupon.restaurantId &&
+      !coupon.marketId &&
       !(coupon.productIds || []).length &&
       !(coupon.restaurantItemIds || []).length;
 
@@ -174,6 +193,9 @@ export const validateCouponController = async (request, response) => {
       // Restaurant-scoped coupons
       // Valid if: coupon has restaurantId AND it matches the cart's restaurantId
       (restaurantId && coupon.restaurantId && String(coupon.restaurantId) === String(restaurantId)) ||
+
+      // Market-scoped coupons (MARKET_SELLER) — valid when the cart touches that market
+      (coupon.marketId && cartMarketIds.includes(String(coupon.marketId?._id || coupon.marketId))) ||
       
       // Generic audience without specific shop (legacy support)
       (coupon.audience === "grocery" && (shopId || productId) && !coupon.shopId && !(coupon.productIds || []).length) ||
@@ -226,11 +248,17 @@ export const getAllCouponsAdminController = async (request, response) => {
   }
 };
 
+const scopeQuery = (scope) => {
+  if (scope.audience === "market") {
+    return { $or: [{ marketId: scope.marketId }, { createdBy: scope.createdBy }] };
+  }
+  return scope.audience === "grocery" ? { shopId: scope.shopId } : { restaurantId: scope.restaurantId };
+};
+
 export const getSellerCouponsController = async (request, response) => {
   try {
     const scope = await sellerScope(request);
-    const query = scope.audience === "grocery" ? { shopId: scope.shopId } : { restaurantId: scope.restaurantId };
-    const coupons = await CouponModel.find(query).sort({ createdAt: -1 });
+    const coupons = await CouponModel.find(scopeQuery(scope)).sort({ createdAt: -1 });
     return response.status(200).json({ success: true, error: false, data: coupons });
   } catch (error) {
     return response.status(error.statusCode || 500).json({ success: false, error: true, message: error.message || error });
@@ -255,7 +283,7 @@ export const updateCouponController = async (request, response) => {
     let query = { _id: request.params.id };
     if (SELLER_ROLES.includes(request.currentUser?.role)) {
       const scope = await sellerScope(request);
-      query = scope.audience === "grocery" ? { ...query, shopId: scope.shopId } : { ...query, restaurantId: scope.restaurantId };
+      query = { _id: request.params.id, ...scopeQuery(scope) };
       Object.assign(payload, scope);
     }
 
@@ -275,7 +303,7 @@ export const deleteCouponController = async (request, response) => {
     let query = { _id: request.params.id };
     if (SELLER_ROLES.includes(request.currentUser?.role)) {
       const scope = await sellerScope(request);
-      query = scope.audience === "grocery" ? { ...query, shopId: scope.shopId } : { ...query, restaurantId: scope.restaurantId };
+      query = { _id: request.params.id, ...scopeQuery(scope) };
     }
     const coupon = await CouponModel.findOneAndDelete(query);
     if (!coupon) {
