@@ -1023,15 +1023,9 @@ export async function createSellerByAdminController(request, response) {
         const hashPassword = await bcryptjs.hash(password, salt);
         const sellerRole = normalizePanelRole(role, 'SELLER');
 
-        // MARKET_SELLER: market-scoped manager — needs an assigned market
-        if (sellerRole === 'MARKET_SELLER') {
-            if (!marketId) {
-                return response.status(400).json({
-                    message: "Please select a market for the market seller",
-                    error: true,
-                    success: false,
-                });
-            }
+        // MARKET_SELLER: market-scoped manager — market optional at creation,
+        // admin can assign/change it later via user-access (sellerMarketId)
+        if (sellerRole === 'MARKET_SELLER' && marketId) {
             const market = await Market.findById(marketId).lean();
             if (!market) {
                 return response.status(400).json({
@@ -1059,7 +1053,7 @@ export async function createSellerByAdminController(request, response) {
             verify_email: true,
             status: "Active",
             storeProfile,
-            sellerMarketId: sellerRole === 'MARKET_SELLER' ? marketId : null,
+            sellerMarketId: sellerRole === 'MARKET_SELLER' ? (marketId || null) : null,
         });
 
         // Auto-provision GoMarket store (ShopOwner + GroceryShop/Restaurant)
@@ -1129,17 +1123,8 @@ export async function updateUserAccessByAdminController(request, response) {
             payload.sellerMarketId = marketId || null;
         }
 
-        // MARKET_SELLER must always have an assigned market
-        if (payload.role === 'MARKET_SELLER' && marketId === undefined) {
-            const existing = await UserModel.findById(userId).select('sellerMarketId').lean();
-            if (!existing?.sellerMarketId) {
-                return response.status(400).json({
-                    message: "Please select a market for the market seller",
-                    error: true,
-                    success: false,
-                });
-            }
-        }
+        // MARKET_SELLER can be assigned a market later — role change itself is allowed
+        // without one (seller sees an empty market scope until a market is assigned)
         // Switching away from MARKET_SELLER clears the market assignment
         if (payload.role && payload.role !== 'MARKET_SELLER' && marketId === undefined) {
             const existingRole = await UserModel.findById(userId).select('role').lean();
