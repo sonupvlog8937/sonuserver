@@ -100,6 +100,89 @@ const attachSellerToProducts = async (products = []) => {
     }));
 };
 
+// ─── MARKET_SELLER helpers ────────────────────────────────────────────────────
+// MARKET_SELLER is a market-scoped manager: admin assigns one market via
+// user.sellerMarketId and the seller sees ALL orders/products/riders/reviews
+// of that market (not just orders containing their own products).
+
+const getMarketSellerMarketId = async (userId) => {
+    const user = await UserModel.findById(userId).select("sellerMarketId storeProfile.marketId").lean();
+    return user?.sellerMarketId || user?.storeProfile?.marketId || null;
+};
+
+// All user ids that sell inside a market — used to match legacy orders that
+// were created before orders carried marketIds.
+const getMarketSellerUserIds = async (marketId) => {
+    if (!marketId) return [];
+    const [profileSellers, shops, restaurants] = await Promise.all([
+        UserModel.find({ "storeProfile.marketId": marketId }).select("_id").lean(),
+        GroceryShop.find({ marketId }).select("ownerId").lean(),
+        Restaurant.find({ marketId }).select("ownerId").lean(),
+    ]);
+    const ownerIds = [...shops, ...restaurants].map((o) => o.ownerId).filter(Boolean);
+    const owners = ownerIds.length
+        ? await ShopOwner.find({ _id: { $in: ownerIds } }).select("userId").lean()
+        : [];
+    const ids = new Set([
+        ...profileSellers.map((u) => String(u._id)),
+        ...owners.map((o) => String(o.userId)).filter((id) => id !== "undefined" && id !== "null"),
+    ]);
+    ids.delete("undefined");
+    ids.delete("null");
+    return [...ids];
+};
+
+// Mongo filter matching orders that belong to a market: new orders carry
+// marketIds; legacy orders are matched through their products' sellerIds.
+const marketOrderFilter = (marketId, sellerIds = []) => ({
+    $or: [
+        { marketIds: marketId },
+        { marketIds: { $exists: false }, "products.sellerId": { $in: sellerIds } },
+    ],
+});
+
+const isOrderInMarket = (order, marketId, sellerIds = []) => {
+    if (!order || !marketId) return false;
+    const tagged = (order.marketIds || []).map(String);
+    if (tagged.length) return tagged.includes(String(marketId));
+    const sellerSet = new Set(sellerIds.map(String));
+    return (order.products || []).some((p) =>
+        sellerSet.has(String(p.sellerId?._id || p.sellerId))
+    );
+};
+
+// Resolve which markets an order touches from its products.
+const resolveOrderMarketIds = async (products = []) => {
+    const productIds = (products || []).map((p) => p?.productId).filter(Boolean);
+    if (!productIds.length) return [];
+
+    const [groceryProducts, restaurantItems, marketProducts] = await Promise.all([
+        GroceryProduct.find({ _id: { $in: productIds } })
+            .select("shopId")
+            .populate({ path: "shopId", select: "marketId" })
+            .lean(),
+        RestaurantItem.find({ _id: { $in: productIds } })
+            .select("restaurantId")
+            .populate({ path: "restaurantId", select: "marketId" })
+            .lean(),
+        ProductModel.find({ _id: { $in: productIds } }).select("seller").lean(),
+    ]);
+
+    const marketSet = new Set();
+    groceryProducts.forEach((p) => p.shopId?.marketId && marketSet.add(String(p.shopId.marketId)));
+    restaurantItems.forEach((p) => p.restaurantId?.marketId && marketSet.add(String(p.restaurantId.marketId)));
+
+    const sellerIds = [...new Set(marketProducts.map((p) => p.seller).filter(Boolean).map(String))];
+    if (sellerIds.length) {
+        const sellers = await UserModel.find({ _id: { $in: sellerIds } })
+            .select("storeProfile.marketId")
+            .lean();
+        sellers.forEach((s) => s.storeProfile?.marketId && marketSet.add(String(s.storeProfile.marketId)));
+    }
+
+    return [...marketSet];
+};
+
 const updateGoMarketSales = async (products = []) => {
     const groceryOps = [];
     const restaurantOps = [];
@@ -309,6 +392,7 @@ export const createOrderController = async (request, response) => {
 
         const productsWithSeller = await attachSellerToProducts(request.body.products);
         const goMarketOrder = isGoMarketOrder(productsWithSeller);
+        const orderMarketIds = await resolveOrderMarketIds(productsWithSeller);
 
         // Check if this is user's first order
         const existingOrders = await OrderModel.countDocuments({ userId: request.body.userId });
@@ -386,6 +470,7 @@ export const createOrderController = async (request, response) => {
             shippingFee: shippingFee,
             deliveryFee: deliveryFee,
             discount_amount: request.body.discount_amount || request.body.discountAmount || 0,
+            marketIds: orderMarketIds,
             goMarketData: {
                 orderType: goMarketOrder ? "go_market" : "standard",
                 distanceKm: Number(goMarketDistance.distanceKm || 0),
@@ -609,6 +694,7 @@ export async function getOrderByIdController(request, response) {
 
         const role = request.currentUser?.role;
         const isAdmin = ["ADMIN", "VICE_ADMIN"].includes(role);
+        const isMarketSeller = role === "MARKET_SELLER";
         const isSeller = [
             "SELLER", "GROCERY_SELLER", "RESTAURANT_SELLER", "FASHION_SELLER",
             "ELECTRONICS_SELLER", "MEDICAL_SELLER", "BEAUTY_SELLER",
@@ -617,7 +703,16 @@ export async function getOrderByIdController(request, response) {
         ].includes(role);
 
         const accessFilter = { _id: id };
-        if (isSeller) {
+        if (isMarketSeller) {
+            const marketId = await getMarketSellerMarketId(request.userId);
+            const sellerIds = await getMarketSellerUserIds(marketId);
+            accessFilter.$or = marketId
+                ? [
+                    { marketIds: marketId },
+                    { marketIds: { $exists: false }, "products.sellerId": { $in: sellerIds } },
+                ]
+                : [{ _id: null }]; // no market assigned → sees nothing
+        } else if (isSeller) {
             accessFilter["products.sellerId"] = request.userId;
         } else if (role === "DELIVERY_RIDER") {
             accessFilter["deliveryAssignment.riderId"] = request.userId;
@@ -804,6 +899,7 @@ export const captureOrderPaypalController = async (request, response) => {
         req.requestBody({});
 
         const productsWithSeller = await attachSellerToProducts(request.body.products);
+        const paypalMarketIds = await resolveOrderMarketIds(productsWithSeller);
 
         // Check if this is user's first order
         const existingOrders = await OrderModel.countDocuments({ userId: request.body.userId });
@@ -835,6 +931,7 @@ export const captureOrderPaypalController = async (request, response) => {
             shippingFee: shippingFee,
             deliveryFee: deliveryFee,
             discount_amount: request.body.discount_amount || request.body.discountAmount || 0,
+            marketIds: paypalMarketIds,
             date: request.body.date
         }
 
@@ -883,7 +980,19 @@ export const updateOrderStatusController = async (request, response) => {
         const normalizedStatus = normalizeOrderStatus(order_status);
 
         const statusUpdateFilter = { _id: id };
-        if (!["ADMIN", "VICE_ADMIN"].includes(request.currentUser?.role)) {
+        const statusRole = request.currentUser?.role;
+        if (statusRole === "MARKET_SELLER") {
+            const marketId = await getMarketSellerMarketId(request.userId);
+            const sellerIds = await getMarketSellerUserIds(marketId);
+            const existing = await OrderModel.findById(id).select("marketIds products.sellerId").lean();
+            if (!isOrderInMarket(existing, marketId, sellerIds)) {
+                return response.status(404).json({
+                    message: "Order not found",
+                    error: true,
+                    success: false
+                });
+            }
+        } else if (!["ADMIN", "VICE_ADMIN"].includes(statusRole)) {
             statusUpdateFilter["products.sellerId"] = request.userId;
         }
 
@@ -985,7 +1094,19 @@ export const updateReturnRefundStatusController = async (request, response) => {
         const { returnStatus, refundStatus, refundMethod, refundAmount } = request.body;
 
         const orderFilter = { _id: id };
-        if (!["ADMIN", "VICE_ADMIN"].includes(request.currentUser?.role)) {
+        const refundRole = request.currentUser?.role;
+        if (refundRole === "MARKET_SELLER") {
+            const marketId = await getMarketSellerMarketId(request.userId);
+            const sellerIds = await getMarketSellerUserIds(marketId);
+            const existing = await OrderModel.findById(id).select("marketIds products.sellerId").lean();
+            if (!isOrderInMarket(existing, marketId, sellerIds)) {
+                return response.status(404).json({
+                    message: "Order not found",
+                    error: true,
+                    success: false,
+                });
+            }
+        } else if (!["ADMIN", "VICE_ADMIN"].includes(refundRole)) {
             orderFilter["products.sellerId"] = request.userId;
         }
         const order = await OrderModel.findOne(orderFilter);
@@ -1044,7 +1165,17 @@ export async function getSellerOrdersController(request, response) {
         const { page = 1, limit = 10 } = request.query;
         const skip = (Number(page) - 1) * Number(limit);
 
-        const orders = await OrderModel.find({ "products.sellerId": request.userId })
+        let orderFilter;
+        if (request.currentUser?.role === "MARKET_SELLER") {
+            // Market seller sees ALL orders of their assigned market
+            const marketId = await getMarketSellerMarketId(request.userId);
+            const sellerIds = await getMarketSellerUserIds(marketId);
+            orderFilter = marketId ? marketOrderFilter(marketId, sellerIds) : { _id: null };
+        } else {
+            orderFilter = { "products.sellerId": request.userId };
+        }
+
+        const orders = await OrderModel.find(orderFilter)
             .sort({ createdAt: -1 })
             .populate('delivery_address')
             .populate({ path: 'userId', select: 'name email phone goMarketLocation' })
@@ -1053,7 +1184,7 @@ export async function getSellerOrdersController(request, response) {
             .skip(skip)
             .limit(Number(limit));
 
-        const total = await OrderModel.countDocuments({ "products.sellerId": request.userId });
+        const total = await OrderModel.countDocuments(orderFilter);
 
         return response.status(200).json({
             message: "seller order list",
@@ -1469,18 +1600,44 @@ export async function deleteOrder(request, response) {
 export async function getSellerDashboardStats(request, response) {
     try {
         const sellerId = request.userId; // string — same as products.sellerId in DB
+        const isMarketSeller = request.currentUser?.role === "MARKET_SELLER";
 
-        // 1. Total products by this seller
-        const [totalMarketplaceProducts, goMarketProducts] = await Promise.all([
-            ProductModel.countDocuments({ seller: sellerId }),
-            countSellerGoMarketProducts(sellerId),
-        ]);
+        let totalProducts = 0;
+        let orderQuery;
 
-        const totalProducts = totalMarketplaceProducts + goMarketProducts;
+        if (isMarketSeller) {
+            // Market seller: stats cover the whole assigned market
+            const marketId = await getMarketSellerMarketId(sellerId);
+            const marketSellerIds = await getMarketSellerUserIds(marketId);
 
-        // 2. Count orders by status — same match as getSellerOrdersController
+            const [shops, restaurants] = await Promise.all([
+                marketId ? GroceryShop.find({ marketId }).select("_id").lean() : [],
+                marketId ? Restaurant.find({ marketId }).select("_id").lean() : [],
+            ]);
+            const shopIds = shops.map((s) => s._id);
+            const restaurantIds = restaurants.map((r) => r._id);
+
+            const [groceryCount, restaurantCount, marketProductCount] = await Promise.all([
+                shopIds.length ? GroceryProduct.countDocuments({ shopId: { $in: shopIds } }) : 0,
+                restaurantIds.length ? RestaurantItem.countDocuments({ restaurantId: { $in: restaurantIds } }) : 0,
+                marketSellerIds.length ? ProductModel.countDocuments({ seller: { $in: marketSellerIds } }) : 0,
+            ]);
+            totalProducts = groceryCount + restaurantCount + marketProductCount;
+
+            orderQuery = marketId ? marketOrderFilter(marketId, marketSellerIds) : { _id: null };
+        } else {
+            // 1. Total products by this seller
+            const [totalMarketplaceProducts, goMarketProducts] = await Promise.all([
+                ProductModel.countDocuments({ seller: sellerId }),
+                countSellerGoMarketProducts(sellerId),
+            ]);
+            totalProducts = totalMarketplaceProducts + goMarketProducts;
+            orderQuery = { "products.sellerId": sellerId };
+        }
+
+        // 2. Count orders by status
         const allOrders = await OrderModel.find(
-            { "products.sellerId": sellerId },
+            orderQuery,
             { order_status: 1, totalAmt: 1 }  // only fetch needed fields
         ).lean();
 
@@ -1550,12 +1707,15 @@ const getSellerMarketIds = async (sellerId, sellerEmail = "") => {
     ]);
     const marketIds = [...shops, ...restaurants].map((o) => o.marketId).filter(Boolean).map(String);
 
+    // MARKET_SELLER: admin-assigned market is the source of truth
+    const user = await UserModel.findById(sellerId).select("storeProfile.marketId sellerMarketId").lean();
+    if (user?.sellerMarketId) {
+        marketIds.push(String(user.sellerMarketId));
+    }
+
     // Fallback: if ShopOwner chain returned nothing, check User.storeProfile.marketId directly
-    if (!marketIds.length) {
-        const user = await UserModel.findById(sellerId).select("storeProfile.marketId").lean();
-        if (user?.storeProfile?.marketId) {
-            marketIds.push(String(user.storeProfile.marketId));
-        }
+    if (!marketIds.length && user?.storeProfile?.marketId) {
+        marketIds.push(String(user.storeProfile.marketId));
     }
 
     return [...new Set(marketIds)];
@@ -1583,7 +1743,16 @@ export const listDeliveryRidersController = async (request, response) => {
 export const broadcastOrderToMarketController = async (request, response) => {
     try {
         const isAdmin = ["ADMIN", "VICE_ADMIN"].includes(request.currentUser?.role);
-        const order = await OrderModel.findOne({ _id: request.params.id, "products.sellerId": request.userId });
+        const isMarketSeller = request.currentUser?.role === "MARKET_SELLER";
+        let order = null;
+        if (isMarketSeller) {
+            const candidate = await OrderModel.findById(request.params.id);
+            const marketId = await getMarketSellerMarketId(request.userId);
+            const sellerIds = await getMarketSellerUserIds(marketId);
+            if (candidate && isOrderInMarket(candidate, marketId, sellerIds)) order = candidate;
+        } else {
+            order = await OrderModel.findOne({ _id: request.params.id, "products.sellerId": request.userId });
+        }
         if (!order && !isAdmin) {
             return response.status(404).json({ success: false, error: true, message: "Seller order not found" });
         }
@@ -1658,7 +1827,16 @@ export const assignOrderToRiderController = async (request, response) => {
         const { riderId } = request.body || {};
         if (!riderId) return response.status(400).json({ success: false, error: true, message: "Select a delivery rider" });
 
-        const order = await OrderModel.findOne({ _id: request.params.id, "products.sellerId": request.userId });
+        const isMarketSeller = request.currentUser?.role === "MARKET_SELLER";
+        let order = null;
+        if (isMarketSeller) {
+            const candidate = await OrderModel.findById(request.params.id);
+            const marketId = await getMarketSellerMarketId(request.userId);
+            const sellerIds = await getMarketSellerUserIds(marketId);
+            if (candidate && isOrderInMarket(candidate, marketId, sellerIds)) order = candidate;
+        } else {
+            order = await OrderModel.findOne({ _id: request.params.id, "products.sellerId": request.userId });
+        }
         if (!order && !isAdmin) {
             return response.status(404).json({ success: false, error: true, message: "Seller order not found" });
         }
@@ -1739,14 +1917,24 @@ export const getRiderOrdersController = async (request, response) => {
             }).select("_id").lean();
             const sellerIds = marketSellers.map((seller) => seller._id);
 
-            if (sellerIds.length) {
+            // Orders tagged with the rider's market (e.g. broadcast by MARKET_SELLER)
+            // or orders containing products of sellers in that market.
+            const orderScopeOr = [];
+            if (sellerIds.length) orderScopeOr.push({ "products.sellerId": { $in: sellerIds } });
+            orderScopeOr.push({ marketIds: riderMarketId });
+
+            if (orderScopeOr.length) {
                 const availableFilter = {
-                    "products.sellerId": { $in: sellerIds },
                     "deliveryAssignment.status": "broadcast",
-                    $or: [
-                        { "deliveryAssignment.riderId": { $exists: false } },
-                        { "deliveryAssignment.riderId": null }
-                    ]
+                    $and: [
+                        {
+                            $or: [
+                                { "deliveryAssignment.riderId": { $exists: false } },
+                                { "deliveryAssignment.riderId": null }
+                            ]
+                        },
+                        { $or: orderScopeOr },
+                    ],
                 };
                 filters.push(availableFilter);
             }
@@ -1876,8 +2064,11 @@ export const confirmRiderOrderController = async (request, response) => {
         const searchConditions = [
             { "deliveryAssignment.riderId": request.userId, "deliveryAssignment.status": { $in: ["assigned", "broadcast"] } },
         ];
-        if (sellerIds.length) {
-            searchConditions.push({ "deliveryAssignment.status": "broadcast", "products.sellerId": { $in: sellerIds } });
+        const broadcastScopeOr = [];
+        if (sellerIds.length) broadcastScopeOr.push({ "products.sellerId": { $in: sellerIds } });
+        if (riderMarketId) broadcastScopeOr.push({ marketIds: riderMarketId });
+        if (broadcastScopeOr.length) {
+            searchConditions.push({ "deliveryAssignment.status": "broadcast", $or: broadcastScopeOr });
         }
 
         // First check if order exists and its current status
