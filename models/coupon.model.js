@@ -63,8 +63,14 @@ const couponSchema = new mongoose.Schema(
     },
     audience: {
       type: String,
-      enum: ["global", "grocery", "restaurant", "fashion", "electronics", "medical", "beauty", "home_kitchen", "gifts_toys", "books_stationery", "jewellery", "hardware", "automobile"],
+      enum: ["global", "market", "grocery", "restaurant", "fashion", "electronics", "medical", "beauty", "home_kitchen", "gifts_toys", "books_stationery", "jewellery", "hardware", "automobile"],
       default: "global",
+      index: true,
+    },
+    marketId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Market",
+      default: null,
       index: true,
     },
     shopId: {

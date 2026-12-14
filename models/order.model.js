@@ -139,6 +139,13 @@ const orderSchema = new mongoose.Schema(
       type: Number,
       default: 0,
     },
+    // Markets this order touches (derived from product sellers / shops / restaurants)
+    marketIds: {
+      type: [mongoose.Schema.ObjectId],
+      ref: "Market",
+      default: [],
+      index: true,
+    },
     returnRequest: {
       requested: {
         type: Boolean,

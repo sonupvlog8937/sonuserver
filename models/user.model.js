@@ -100,7 +100,7 @@ const userSchema = mongoose.Schema({
     },
     role: {
         type: String,
-        enum: ['ADMIN', 'VICE_ADMIN', 'USER', 'SELLER', 'GROCERY_SELLER', 'RESTAURANT_SELLER', 'FASHION_SELLER', 'ELECTRONICS_SELLER', 'MEDICAL_SELLER', 'BEAUTY_SELLER', 'HOME_KITCHEN_SELLER', 'GIFTS_TOYS_SELLER', 'BOOKS_STATIONERY_SELLER', 'JEWELLERY_SELLER', 'HARDWARE_SELLER', 'AUTOMOBILE_SELLER', 'DELIVERY_RIDER'],
+        enum: ['ADMIN', 'VICE_ADMIN', 'USER', 'SELLER', 'MARKET_SELLER', 'GROCERY_SELLER', 'RESTAURANT_SELLER', 'FASHION_SELLER', 'ELECTRONICS_SELLER', 'MEDICAL_SELLER', 'BEAUTY_SELLER', 'HOME_KITCHEN_SELLER', 'GIFTS_TOYS_SELLER', 'BOOKS_STATIONERY_SELLER', 'JEWELLERY_SELLER', 'HARDWARE_SELLER', 'AUTOMOBILE_SELLER', 'DELIVERY_RIDER'],
         default: "USER"
     },
     signUpWithGoogle:{
@@ -166,6 +166,12 @@ const userSchema = mongoose.Schema({
         ref: 'Market',
         default: null
          },
+    // MARKET_SELLER: single market this seller manages (orders, riders, coupons, reviews scoped to it)
+    sellerMarketId: {
+        type: mongoose.Schema.ObjectId,
+        ref: 'Market',
+        default: null
+    },
     goMarketLocation: {
         type: {
             type: String,
