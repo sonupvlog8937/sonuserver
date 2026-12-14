@@ -23,21 +23,21 @@ import Restaurant from '../models/restaurant.model.js';
 import GroceryProduct from '../models/groceryProduct.model.js';
 import RestaurantItem from '../models/restaurantItem.model.js';
 
-// All seller roles (13 types total)
+// All seller roles (14 types total — MARKET_SELLER is admin-assigned, market-scoped)
 const SELLER_ROLES = [
-    'SELLER', 'GROCERY_SELLER', 'RESTAURANT_SELLER', 
-    'FASHION_SELLER', 'ELECTRONICS_SELLER', 'MEDICAL_SELLER', 
-    'BEAUTY_SELLER', 'HOME_KITCHEN_SELLER', 'GIFTS_TOYS_SELLER', 
-    'BOOKS_STATIONERY_SELLER', 'JEWELLERY_SELLER', 'HARDWARE_SELLER', 
+    'SELLER', 'MARKET_SELLER', 'GROCERY_SELLER', 'RESTAURANT_SELLER',
+    'FASHION_SELLER', 'ELECTRONICS_SELLER', 'MEDICAL_SELLER',
+    'BEAUTY_SELLER', 'HOME_KITCHEN_SELLER', 'GIFTS_TOYS_SELLER',
+    'BOOKS_STATIONERY_SELLER', 'JEWELLERY_SELLER', 'HARDWARE_SELLER',
     'AUTOMOBILE_SELLER'
 ];
 
-// All allowed panel roles (17 types: 13 sellers + ADMIN + VICE_ADMIN + USER + DELIVERY_RIDER)
+// All allowed panel roles (18 types: 14 sellers + ADMIN + VICE_ADMIN + USER + DELIVERY_RIDER)
 const ALL_PANEL_ROLES = ['ADMIN', 'VICE_ADMIN', 'USER', 'DELIVERY_RIDER', ...SELLER_ROLES];
 
-// Roles allowed for public signup
-const PUBLIC_SIGNUP_SELLER_ROLES = [...SELLER_ROLES, 'DELIVERY_RIDER'];
-const GO_MARKET_SHOP_SELLER_ROLES = SELLER_ROLES.filter((role) => role !== 'SELLER' && role !== 'RESTAURANT_SELLER');
+// Roles allowed for public signup (MARKET_SELLER is admin-only)
+const PUBLIC_SIGNUP_SELLER_ROLES = SELLER_ROLES.filter((role) => role !== 'MARKET_SELLER').concat('DELIVERY_RIDER');
+const GO_MARKET_SHOP_SELLER_ROLES = SELLER_ROLES.filter((role) => !['SELLER', 'RESTAURANT_SELLER', 'MARKET_SELLER'].includes(role));
 
 const isSellerRole = (role) => SELLER_ROLES.includes(role);
 
@@ -1023,6 +1023,25 @@ export async function createSellerByAdminController(request, response) {
         const hashPassword = await bcryptjs.hash(password, salt);
         const sellerRole = normalizePanelRole(role, 'SELLER');
 
+        // MARKET_SELLER: market-scoped manager — needs an assigned market
+        if (sellerRole === 'MARKET_SELLER') {
+            if (!marketId) {
+                return response.status(400).json({
+                    message: "Please select a market for the market seller",
+                    error: true,
+                    success: false,
+                });
+            }
+            const market = await Market.findById(marketId).lean();
+            if (!market) {
+                return response.status(400).json({
+                    message: "Selected market not found",
+                    error: true,
+                    success: false,
+                });
+            }
+        }
+
         // Build storeProfile if GoMarket seller role
         const isGoMarketSeller = GO_MARKET_SHOP_SELLER_ROLES.includes(sellerRole) || sellerRole === 'RESTAURANT_SELLER';
         const storeProfile = isGoMarketSeller ? {
@@ -1040,6 +1059,7 @@ export async function createSellerByAdminController(request, response) {
             verify_email: true,
             status: "Active",
             storeProfile,
+            sellerMarketId: sellerRole === 'MARKET_SELLER' ? marketId : null,
         });
 
         // Auto-provision GoMarket store (ShopOwner + GroceryShop/Restaurant)
@@ -1076,7 +1096,7 @@ export async function createSellerByAdminController(request, response) {
 
 export async function updateUserAccessByAdminController(request, response) {
     try {
-        const { userId, status, role } = request.body;
+        const { userId, status, role, marketId } = request.body;
 
         console.log('📥 Update user access request:', { userId, status, role }); // Debug
 
@@ -1094,6 +1114,38 @@ export async function updateUserAccessByAdminController(request, response) {
             const normalizedRole = normalizePanelRole(role, 'USER');
             console.log('🔄 Role normalization:', { input: role, normalized: normalizedRole }); // Debug
             payload.role = normalizedRole;
+        }
+        if (marketId !== undefined) {
+            if (marketId) {
+                const market = await Market.findById(marketId).lean();
+                if (!market) {
+                    return response.status(400).json({
+                        message: "Selected market not found",
+                        error: true,
+                        success: false,
+                    });
+                }
+            }
+            payload.sellerMarketId = marketId || null;
+        }
+
+        // MARKET_SELLER must always have an assigned market
+        if (payload.role === 'MARKET_SELLER' && marketId === undefined) {
+            const existing = await UserModel.findById(userId).select('sellerMarketId').lean();
+            if (!existing?.sellerMarketId) {
+                return response.status(400).json({
+                    message: "Please select a market for the market seller",
+                    error: true,
+                    success: false,
+                });
+            }
+        }
+        // Switching away from MARKET_SELLER clears the market assignment
+        if (payload.role && payload.role !== 'MARKET_SELLER' && marketId === undefined) {
+            const existingRole = await UserModel.findById(userId).select('role').lean();
+            if (existingRole?.role === 'MARKET_SELLER') {
+                payload.sellerMarketId = null;
+            }
         }
 
         if (!Object.keys(payload).length) {
@@ -1473,7 +1525,7 @@ export async function refreshToken(request, response) {
 export async function userDetails(request, response) {
     try {
         const userId = request.userId;
-        const user   = await UserModel.findById(userId).select('-password -refresh_token').populate('address_details');
+        const user   = await UserModel.findById(userId).select('-password -refresh_token').populate('address_details').populate('sellerMarketId', 'name city state');
 
         return response.json({
             message: 'user details',
@@ -1839,7 +1891,57 @@ export async function getAllReviews(request, response) {
 
         if (isSellerRole(request.currentUser?.role)) {
             const userRole = request.currentUser?.role;
-            
+
+            if (userRole === 'MARKET_SELLER') {
+                // Market seller: reviews of ALL products + shops/restaurants in their market
+                const me = await UserModel.findById(request.userId).select('sellerMarketId storeProfile.marketId').lean();
+                const marketId = me?.sellerMarketId || me?.storeProfile?.marketId || null;
+
+                if (!marketId) {
+                    return response.status(200).json({
+                        error: false,
+                        success: true,
+                        reviews: [],
+                        pagination: { page, limit, total: 0, totalPages: 0 }
+                    });
+                }
+
+                const [shops, restaurants] = await Promise.all([
+                    GroceryShop.find({ marketId }).select('_id').lean(),
+                    Restaurant.find({ marketId }).select('_id').lean(),
+                ]);
+                const shopIds = shops.map((s) => s._id);
+                const restaurantIds = restaurants.map((r) => r._id);
+
+                const marketSellerUsers = await UserModel.find({ 'storeProfile.marketId': marketId }).select('_id').lean();
+                const marketSellerIds = marketSellerUsers.map((u) => u._id);
+
+                const [gProducts, rItems, mProducts] = await Promise.all([
+                    shopIds.length ? GroceryProduct.find({ shopId: { $in: shopIds } }).select('_id name image images').lean() : [],
+                    restaurantIds.length ? RestaurantItem.find({ restaurantId: { $in: restaurantIds } }).select('_id itemName image images').lean() : [],
+                    marketSellerIds.length ? ProductModel.find({ seller: { $in: marketSellerIds } }).select('_id name images').lean() : [],
+                ]);
+
+                productMeta = [...gProducts, ...rItems, ...mProducts];
+
+                const productIds = productMeta.map((p) => String(p._id));
+                const outletIds = [...shopIds, ...restaurantIds].map((id) => String(id));
+
+                const orClauses = [];
+                if (productIds.length) orClauses.push({ productId: { $in: productIds } });
+                if (outletIds.length) orClauses.push({ outletId: { $in: outletIds }, targetType: { $in: ['grocery_shop', 'restaurant'] } });
+
+                if (!orClauses.length) {
+                    return response.status(200).json({
+                        error: false,
+                        success: true,
+                        reviews: [],
+                        pagination: { page, limit, total: 0, totalPages: 0 }
+                    });
+                }
+
+                reviewFilter = orClauses.length === 1 ? orClauses[0] : { $or: orClauses };
+            } else {
             // Get seller's product IDs based on their role
             if (userRole === 'SELLER') {
                 // Regular marketplace products
@@ -1890,6 +1992,7 @@ export async function getAllReviews(request, response) {
             }
 
             reviewFilter = { productId: { $in: sellerProductIds } };
+            }
         }
 
         const total = await ReviewModel.countDocuments(reviewFilter);
@@ -2197,8 +2300,8 @@ export async function getAllUsers(request, response) {
         }
         // ADMIN sees everyone (no filter needed)
 
-        const totalUsers = await UserModel.find(filter);
-        const users      = await UserModel.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(parseInt(limit));
+        const totalUsers = await UserModel.find(filter).populate('sellerMarketId', 'name city state');
+        const users      = await UserModel.find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(parseInt(limit)).populate('sellerMarketId', 'name city state');
         const total      = await UserModel.countDocuments(filter);
 
         console.log('📊 getAllUsers response:', { 
