@@ -54,7 +54,7 @@ const allowedOrigins = [
   "http://localhost:8000",
   "http://localhost:3000",
   "http://localhost:8081",      // Expo dev server - ADDED
-  "http://127.0.0.1:8081",      // Alternative localhost - ADDED
+  "http://127.0.0.1:8081",      // Alternative localhost - ADDEDed
   "exp://localhost:8081",
 ];
 
