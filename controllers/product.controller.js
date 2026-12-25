@@ -1,12 +1,21 @@
 import ReviewModel from "../models/reviews.model.js";
+import { formatReviewsWithLikes, toggleReviewLikeById } from "../utils/reviewLikes.js";
 import UserModel from "../models/user.model.js";
 import ProductModel from "../models/product.modal.js";
 import ProductRAMSModel from "../models/productRAMS.js";
 import ProductWEIGHTModel from "../models/productWEIGHT.js";
 import ProductSIZEModel from "../models/productSIZE.js";
+import GroceryShop from "../models/groceryShop.model.js";
+import Restaurant from "../models/restaurant.model.js";
 import GroceryProduct from "../models/groceryProduct.model.js";
 import RestaurantItem from "../models/restaurantItem.model.js";
 import RestaurantMenu from "../models/restaurantMenu.model.js";
+import {
+  buildStandardProductQuery,
+  buildGoMarketShopQuery,
+  buildRestaurantItemQuery,
+  buildProductSort,
+} from "../utils/productQueryBuilder.js";
 import {
   assertSellerOwnsGroceryProduct,
   assertSellerOwnsRestaurantItem,
@@ -602,34 +611,199 @@ export async function createProduct(request, response) {
 }
 
 
-//get all products
+//get all products (supports advanced filtering, sorting & catalog analytics)
 export async function getAllProducts(request, response) {
   try {
     backfillProductRatingsOnce();
-    const page = parseInt(request.query.page) || 1;
-    const limit = parseInt(request.query.limit) || 20; // ✅ Default 20
-    const total = await ProductModel.countDocuments();
-    const totalPages = Math.ceil(total / limit);
-    
-    const products = await ProductModel.find()
-      .populate("seller", "name email role status storeProfile")
-      .sort({ sale: -1, createdAt: -1 })
-      .skip((page - 1) * limit)
-      .limit(limit)
-      .lean(); // ✅ FIX: lean() — 2-3x faster, plain JS object return karta hai
-    
-    if (!products) return response.status(400).json({ error: true, success: false });
-    
+    const page = Math.max(parseInt(request.query.page, 10) || 1, 1);
+    const limit = Math.min(Math.max(parseInt(request.query.limit, 10) || 20, 1), 200);
+    const filter = buildStandardProductQuery(request.query);
+    const sort = buildProductSort(request.query.sortBy, "standard");
+
+    const [products, filteredCount, aggArr] = await Promise.all([
+      ProductModel.find(filter)
+        .populate("seller", "name email role status storeProfile")
+        .sort(sort)
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .lean(),
+      ProductModel.countDocuments(filter),
+      ProductModel.aggregate([
+        {
+          $facet: {
+            stats: [
+              {
+                $group: {
+                  _id: null,
+                  totalCount: { $sum: 1 },
+                  inStockCount: {
+                    $sum: { $cond: [{ $gt: [{ $ifNull: ["$countInStock", 0] }, 0] }, 1, 0] },
+                  },
+                  lowStockCount: {
+                    $sum: {
+                      $cond: [
+                        {
+                          $and: [
+                            { $gt: [{ $ifNull: ["$countInStock", 0] }, 0] },
+                            { $lte: [{ $ifNull: ["$countInStock", 0] }, 5] },
+                          ],
+                        },
+                        1,
+                        0,
+                      ],
+                    },
+                  },
+                  outOfStock: {
+                    $sum: { $cond: [{ $lte: [{ $ifNull: ["$countInStock", 0] }, 0] }, 1, 0] },
+                  },
+                  featuredCount: {
+                    $sum: { $cond: [{ $eq: ["$isFeatured", true] }, 1, 0] },
+                  },
+                  sponsoredCount: {
+                    $sum: { $cond: [{ $eq: ["$isSponsored", true] }, 1, 0] },
+                  },
+                  discountedCount: {
+                    $sum: { $cond: [{ $gt: [{ $ifNull: ["$discount", 0] }, 0] }, 1, 0] },
+                  },
+                  totalSales: { $sum: { $ifNull: ["$sale", 0] } },
+                  avgPrice: { $avg: { $ifNull: ["$price", 0] } },
+                  avgRating: { $avg: { $ifNull: ["$rating", 0] } },
+                  totalInventoryValue: {
+                    $sum: {
+                      $multiply: [
+                        { $max: [{ $ifNull: ["$countInStock", 0] }, 0] },
+                        { $ifNull: ["$price", 0] },
+                      ],
+                    },
+                  },
+                },
+              },
+            ],
+            brands: [
+              { $match: { brand: { $type: "string", $nin: ["", " "] } } },
+              { $group: { _id: "$brand", count: { $sum: 1 } } },
+              { $sort: { count: -1 } },
+              { $limit: 40 },
+            ],
+          },
+        },
+      ]),
+    ]);
+
+    const rawStats = aggArr?.[0]?.stats?.[0] || {};
+    const stats = {
+      totalCount: Number(rawStats.totalCount || 0),
+      inStockCount: Number(rawStats.inStockCount || 0),
+      lowStockCount: Number(rawStats.lowStockCount || 0),
+      outOfStock: Number(rawStats.outOfStock || 0),
+      featuredCount: Number(rawStats.featuredCount || 0),
+      sponsoredCount: Number(rawStats.sponsoredCount || 0),
+      discountedCount: Number(rawStats.discountedCount || 0),
+      totalSales: Number(rawStats.totalSales || 0),
+      avgPrice: Math.round(Number(rawStats.avgPrice || 0)),
+      avgRating: Number(Number(rawStats.avgRating || 0).toFixed(1)),
+      totalInventoryValue: Math.round(Number(rawStats.totalInventoryValue || 0)),
+    };
+    const brands = (aggArr?.[0]?.brands || []).map((b) => b._id).filter(Boolean);
+    const totalPages = Math.ceil(filteredCount / limit);
+
     return response.status(200).json({
-      error: false, 
-      success: true, 
+      error: false,
+      success: true,
       products: applyUserRatingFieldsList(products),
-      total,
-      totalProducts: total, // ✅ For AllProductsSection compatibility
-      page, 
+      total: filteredCount,
+      totalProducts: filteredCount,
+      filteredCount,
+      page,
       totalPages,
-      totalCount: total,
+      totalCount: stats.totalCount,
+      inStockCount: stats.inStockCount,
+      lowStockCount: stats.lowStockCount,
+      outOfStock: stats.outOfStock,
+      featuredCount: stats.featuredCount,
+      sponsoredCount: stats.sponsoredCount,
+      analytics: stats,
+      brands,
     });
+  } catch (error) {
+    return response.status(500).json({ message: error.message || error, error: true, success: false });
+  }
+}
+
+export async function updateProductStock(request, response) {
+  try {
+    const { id } = request.params;
+    const rawStock = request.body?.countInStock ?? request.body?.stock;
+    const countInStock = Math.max(0, Number(rawStock));
+
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return response.status(400).json({ error: true, success: false, message: "Invalid product ID" });
+    }
+    if (!Number.isFinite(countInStock)) {
+      return response.status(400).json({ error: true, success: false, message: "Stock must be a valid number" });
+    }
+
+    const filter = request.currentUser?.role === "ADMIN" ? { _id: id } : { _id: id, seller: request.userId };
+    const product = await ProductModel.findOneAndUpdate(
+      filter,
+      { $set: { countInStock } },
+      { new: true }
+    )
+      .select("_id countInStock")
+      .lean();
+
+    if (!product) {
+      return response.status(404).json({ error: true, success: false, message: "Product not found or access denied" });
+    }
+
+    invalidateCatalogIndex();
+    return response.status(200).json({ error: false, success: true, product });
+  } catch (error) {
+    return response.status(500).json({ message: error.message || error, error: true, success: false });
+  }
+}
+
+export async function updateFeaturedProductStatus(request, response) {
+  try {
+    const { id } = request.params;
+    const { isFeatured } = request.body;
+    const role = request.currentUser?.role;
+
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return response.status(400).json({ error: true, success: false, message: "Invalid product ID" });
+    }
+    if (typeof isFeatured !== "boolean") {
+      return response.status(400).json({ error: true, success: false, message: "isFeatured must be a boolean" });
+    }
+
+    let updated = null;
+    if (GO_MARKET_SHOP_SELLERS.includes(role)) {
+      const owned = await assertSellerOwnsGroceryProduct(id, request.userId, request.currentUser.email);
+      if (owned) {
+        updated = await GroceryProduct.findByIdAndUpdate(id, { $set: { isFeatured } }, { new: true })
+          .select("_id isFeatured")
+          .lean();
+      }
+    } else if (role === "RESTAURANT_SELLER") {
+      const owned = await assertSellerOwnsRestaurantItem(id, request.userId, request.currentUser.email);
+      if (owned) {
+        updated = await RestaurantItem.findByIdAndUpdate(id, { $set: { isFeatured } }, { new: true })
+          .select("_id isFeatured")
+          .lean();
+      }
+    } else {
+      const filter = role === "ADMIN" ? { _id: id } : { _id: id, seller: request.userId };
+      updated = await ProductModel.findOneAndUpdate(filter, { $set: { isFeatured } }, { new: true })
+        .select("_id isFeatured")
+        .lean();
+    }
+
+    if (!updated) {
+      return response.status(404).json({ error: true, success: false, message: "Product not found or access denied" });
+    }
+
+    invalidateCatalogIndex();
+    return response.status(200).json({ error: false, success: true, product: updated });
   } catch (error) {
     return response.status(500).json({ message: error.message || error, error: true, success: false });
   }
@@ -1346,34 +1520,107 @@ export async function getProductsBySellerPublic(request, response) {
 export async function getSellerProducts(request, response) {
   try {
     const role = request.currentUser?.role;
-    const page = parseInt(request.query.page) || 1;
-    const limit = parseInt(request.query.limit) || 25;
+    const page = Math.max(parseInt(request.query.page, 10) || 1, 1);
+    const limit = Math.min(Math.max(parseInt(request.query.limit, 10) || 25, 1), 200);
     const skip = (page - 1) * limit;
 
-    // All GoMarket shop sellers (Fashion, Electronics, etc.) use GroceryShop model
+    // All GoMarket shop sellers (Fashion, Electronics, Grocery, etc.) use GroceryShop model
     if (GO_MARKET_SHOP_SELLERS.includes(role)) {
       const shop = await getSellerGroceryShop(request.userId, request.currentUser.email);
       if (!shop) {
-        return response.status(200).json({ error: false, success: true, products: [], total: 0, totalPages: 0, page });
+        return response.status(200).json({
+          error: false, success: true, products: [], total: 0, totalCount: 0, filteredCount: 0,
+          totalPages: 0, page, outOfStock: 0, lowStockCount: 0, inStockCount: 0, featuredCount: 0,
+          analytics: {}, filterCategories: [],
+        });
       }
-      const total = await GroceryProduct.countDocuments({ shopId: shop._id });
-      const outOfStock = await GroceryProduct.countDocuments({ shopId: shop._id, stock: 0 });
-      const lowStockCount = await GroceryProduct.countDocuments({ shopId: shop._id, stock: { $gt: 0, $lt: 10 } });
-      const products = await GroceryProduct.find({ shopId: shop._id })
-        .sort({ createdAt: -1 })
-        .populate("categoryId subCategoryId")
-        .skip(skip)
-        .limit(limit)
-        .lean();
-      const mapped = products.map(mapGroceryProductToAdminProduct);
+
+      const filter = buildGoMarketShopQuery(shop._id, request.query);
+      const sort = buildProductSort(request.query.sortBy, "grocery");
+
+      const [products, filteredCount, aggArr, catDocs] = await Promise.all([
+        GroceryProduct.find(filter)
+          .sort(sort)
+          .populate("categoryId subCategoryId")
+          .skip(skip)
+          .limit(limit)
+          .lean(),
+        GroceryProduct.countDocuments(filter),
+        GroceryProduct.aggregate([
+          { $match: { shopId: shop._id } },
+          {
+            $group: {
+              _id: null,
+              totalCount: { $sum: 1 },
+              inStockCount: { $sum: { $cond: [{ $gt: [{ $ifNull: ["$stock", 0] }, 0] }, 1, 0] } },
+              lowStockCount: {
+                $sum: {
+                  $cond: [
+                    { $and: [{ $gt: [{ $ifNull: ["$stock", 0] }, 0] }, { $lt: [{ $ifNull: ["$stock", 0] }, 10] }] },
+                    1,
+                    0,
+                  ],
+                },
+              },
+              outOfStock: { $sum: { $cond: [{ $lte: [{ $ifNull: ["$stock", 0] }, 0] }, 1, 0] } },
+              featuredCount: { $sum: { $cond: [{ $eq: ["$isFeatured", true] }, 1, 0] } },
+              discountedCount: {
+                $sum: {
+                  $cond: [
+                    { $and: [{ $gt: [{ $ifNull: ["$discountPrice", 0] }, 0] }, { $lt: ["$discountPrice", "$price"] }] },
+                    1,
+                    0,
+                  ],
+                },
+              },
+              totalSales: { $sum: { $ifNull: ["$soldCount", 0] } },
+              avgPrice: { $avg: { $ifNull: ["$price", 0] } },
+              totalInventoryValue: {
+                $sum: { $multiply: [{ $max: [{ $ifNull: ["$stock", 0] }, 0] }, { $ifNull: ["$price", 0] }] },
+              },
+            },
+          },
+        ]),
+        GroceryProduct.find({ shopId: shop._id, categoryId: { $ne: null } })
+          .select("categoryId")
+          .populate("categoryId", "name")
+          .lean(),
+      ]);
+
+      const raw = aggArr?.[0] || {};
+      const catMap = new Map();
+      catDocs.forEach((doc) => {
+        if (doc.categoryId?._id && doc.categoryId?.name) {
+          catMap.set(String(doc.categoryId._id), { _id: String(doc.categoryId._id), name: doc.categoryId.name });
+        }
+      });
+
+      const stats = {
+        totalCount: Number(raw.totalCount || 0),
+        inStockCount: Number(raw.inStockCount || 0),
+        lowStockCount: Number(raw.lowStockCount || 0),
+        outOfStock: Number(raw.outOfStock || 0),
+        featuredCount: Number(raw.featuredCount || 0),
+        discountedCount: Number(raw.discountedCount || 0),
+        totalSales: Number(raw.totalSales || 0),
+        avgPrice: Math.round(Number(raw.avgPrice || 0)),
+        totalInventoryValue: Math.round(Number(raw.totalInventoryValue || 0)),
+      };
+
       return response.status(200).json({
         error: false,
         success: true,
-        products: mapped,
-        total,
-        outOfStock,
-        lowStockCount,
-        totalPages: Math.ceil(total / limit),
+        products: products.map(mapGroceryProductToAdminProduct),
+        total: filteredCount,
+        filteredCount,
+        totalCount: stats.totalCount,
+        inStockCount: stats.inStockCount,
+        outOfStock: stats.outOfStock,
+        lowStockCount: stats.lowStockCount,
+        featuredCount: stats.featuredCount,
+        analytics: stats,
+        filterCategories: [...catMap.values()].sort((a, b) => a.name.localeCompare(b.name)),
+        totalPages: Math.ceil(filteredCount / limit),
         page,
       });
     }
@@ -1381,47 +1628,268 @@ export async function getSellerProducts(request, response) {
     if (role === "RESTAURANT_SELLER") {
       const restaurant = await getSellerRestaurant(request.userId, request.currentUser.email);
       if (!restaurant) {
-        return response.status(200).json({ error: false, success: true, products: [], total: 0, totalPages: 0, page });
+        return response.status(200).json({
+          error: false, success: true, products: [], total: 0, totalCount: 0, filteredCount: 0,
+          totalPages: 0, page, totalOnMenu: 0, totalMenuCount: 0, analytics: {}, filterCategories: [],
+        });
       }
-      const total = await RestaurantItem.countDocuments({ restaurantId: restaurant._id });
-      const totalOnMenu = await RestaurantItem.countDocuments({ restaurantId: restaurant._id, isAvailable: { $ne: false } });
-      const totalMenuCount = await RestaurantMenu.countDocuments({ restaurantId: restaurant._id });
-      const items = await RestaurantItem.find({ restaurantId: restaurant._id })
-        .sort({ createdAt: -1 })
-        .populate("categoryId subCategoryId")
-        .skip(skip)
-        .limit(limit)
-        .lean();
-      const mapped = items.map(mapRestaurantItemToAdminProduct);
+
+      const filter = buildRestaurantItemQuery(restaurant._id, request.query);
+      const sort = buildProductSort(request.query.sortBy, "restaurant");
+
+      const [items, filteredCount, totalMenuCount, aggArr, catDocs] = await Promise.all([
+        RestaurantItem.find(filter)
+          .sort(sort)
+          .populate("categoryId subCategoryId")
+          .skip(skip)
+          .limit(limit)
+          .lean(),
+        RestaurantItem.countDocuments(filter),
+        RestaurantMenu.countDocuments({ restaurantId: restaurant._id }),
+        RestaurantItem.aggregate([
+          { $match: { restaurantId: restaurant._id } },
+          {
+            $group: {
+              _id: null,
+              totalCount: { $sum: 1 },
+              availableCount: { $sum: { $cond: [{ $ne: ["$isAvailable", false] }, 1, 0] } },
+              unavailableCount: { $sum: { $cond: [{ $eq: ["$isAvailable", false] }, 1, 0] } },
+              featuredCount: { $sum: { $cond: [{ $eq: ["$isFeatured", true] }, 1, 0] } },
+              discountedCount: {
+                $sum: {
+                  $cond: [
+                    { $and: [{ $gt: [{ $ifNull: ["$discountPrice", 0] }, 0] }, { $lt: ["$discountPrice", "$price"] }] },
+                    1,
+                    0,
+                  ],
+                },
+              },
+              totalSales: { $sum: { $ifNull: ["$soldCount", 0] } },
+              avgPrice: { $avg: { $ifNull: ["$price", 0] } },
+            },
+          },
+        ]),
+        RestaurantItem.find({ restaurantId: restaurant._id, categoryId: { $ne: null } })
+          .select("categoryId")
+          .populate("categoryId", "name")
+          .lean(),
+      ]);
+
+      const raw = aggArr?.[0] || {};
+      const catMap = new Map();
+      catDocs.forEach((doc) => {
+        if (doc.categoryId?._id && doc.categoryId?.name) {
+          catMap.set(String(doc.categoryId._id), { _id: String(doc.categoryId._id), name: doc.categoryId.name });
+        }
+      });
+
+      const stats = {
+        totalCount: Number(raw.totalCount || 0),
+        inStockCount: Number(raw.availableCount || 0),
+        outOfStock: Number(raw.unavailableCount || 0),
+        lowStockCount: 0,
+        featuredCount: Number(raw.featuredCount || 0),
+        discountedCount: Number(raw.discountedCount || 0),
+        totalSales: Number(raw.totalSales || 0),
+        avgPrice: Math.round(Number(raw.avgPrice || 0)),
+        totalInventoryValue: 0,
+      };
+
       return response.status(200).json({
         error: false,
         success: true,
-        products: mapped,
-        total,
-        totalOnMenu,
+        products: items.map(mapRestaurantItemToAdminProduct),
+        total: filteredCount,
+        filteredCount,
+        totalCount: stats.totalCount,
+        totalOnMenu: stats.inStockCount,
+        inStockCount: stats.inStockCount,
+        outOfStock: stats.outOfStock,
+        featuredCount: stats.featuredCount,
         totalMenuCount,
-        totalPages: Math.ceil(total / limit),
+        analytics: stats,
+        filterCategories: [...catMap.values()].sort((a, b) => a.name.localeCompare(b.name)),
+        totalPages: Math.ceil(filteredCount / limit),
         page,
       });
     }
 
-    const total = await ProductModel.countDocuments({ seller: request.userId });
-    const featuredCount = await ProductModel.countDocuments({ seller: request.userId, isFeatured: true });
-    const outOfStock = await ProductModel.countDocuments({ seller: request.userId, countInStock: 0 });
-    const products = await ProductModel.find({ seller: request.userId })
-      .sort({ createdAt: -1 })
-      .populate("seller", "name email role status storeProfile")
-      .skip(skip)
-      .limit(limit);
+    if (role === "MARKET_SELLER") {
+      const user = await UserModel.findById(request.userId).select("sellerMarketId storeProfile.marketId").lean();
+      const marketId = user?.sellerMarketId || user?.storeProfile?.marketId || null;
+      if (!marketId) {
+        return response.status(200).json({
+          error: false, success: true, products: [], total: 0, totalCount: 0, filteredCount: 0,
+          totalPages: 0, page, analytics: {}, brands: [],
+        });
+      }
+
+      const [shops, restaurants, profileSellers] = await Promise.all([
+        GroceryShop.find({ marketId }).select("_id").lean(),
+        Restaurant.find({ marketId }).select("_id").lean(),
+        UserModel.find({ "storeProfile.marketId": marketId }).select("_id").lean(),
+      ]);
+
+      const sellerIds = profileSellers.map((s) => s._id);
+      const filter = buildStandardProductQuery(request.query, { seller: { $in: sellerIds } });
+      const sort = buildProductSort(request.query.sortBy, "standard");
+
+      const [stdProducts, filteredCount, aggArr] = sellerIds.length
+        ? await Promise.all([
+            ProductModel.find(filter)
+              .populate("seller", "name email role status storeProfile")
+              .sort(sort)
+              .skip(skip)
+              .limit(limit)
+              .lean(),
+            ProductModel.countDocuments(filter),
+            ProductModel.aggregate([
+              { $match: { seller: { $in: sellerIds } } },
+              {
+                $group: {
+                  _id: null,
+                  totalCount: { $sum: 1 },
+                  inStockCount: { $sum: { $cond: [{ $gt: [{ $ifNull: ["$countInStock", 0] }, 0] }, 1, 0] } },
+                  lowStockCount: {
+                    $sum: {
+                      $cond: [
+                        { $and: [{ $gt: [{ $ifNull: ["$countInStock", 0] }, 0] }, { $lte: [{ $ifNull: ["$countInStock", 0] }, 5] }] },
+                        1,
+                        0,
+                      ],
+                    },
+                  },
+                  outOfStock: { $sum: { $cond: [{ $lte: [{ $ifNull: ["$countInStock", 0] }, 0] }, 1, 0] } },
+                  featuredCount: { $sum: { $cond: [{ $eq: ["$isFeatured", true] }, 1, 0] } },
+                  totalSales: { $sum: { $ifNull: ["$sale", 0] } },
+                  avgPrice: { $avg: { $ifNull: ["$price", 0] } },
+                  totalInventoryValue: {
+                    $sum: { $multiply: [{ $max: [{ $ifNull: ["$countInStock", 0] }, 0] }, { $ifNull: ["$price", 0] }] },
+                  },
+                },
+              },
+            ]),
+          ])
+        : [[], 0, []];
+
+      const raw = aggArr?.[0] || {};
+      const stats = {
+        totalCount: Number(raw.totalCount || 0),
+        inStockCount: Number(raw.inStockCount || 0),
+        lowStockCount: Number(raw.lowStockCount || 0),
+        outOfStock: Number(raw.outOfStock || 0),
+        featuredCount: Number(raw.featuredCount || 0),
+        totalSales: Number(raw.totalSales || 0),
+        avgPrice: Math.round(Number(raw.avgPrice || 0)),
+        totalInventoryValue: Math.round(Number(raw.totalInventoryValue || 0)),
+        shopsCount: shops.length,
+        restaurantsCount: restaurants.length,
+      };
+
+      return response.status(200).json({
+        error: false,
+        success: true,
+        products: applyUserRatingFieldsList(stdProducts),
+        total: filteredCount,
+        filteredCount,
+        totalCount: stats.totalCount,
+        inStockCount: stats.inStockCount,
+        lowStockCount: stats.lowStockCount,
+        outOfStock: stats.outOfStock,
+        featuredCount: stats.featuredCount,
+        analytics: stats,
+        brands: [],
+        totalPages: Math.ceil(filteredCount / limit),
+        page,
+      });
+    }
+
+    // Standard SELLER
+    const sellerObjId = mongoose.Types.ObjectId.isValid(String(request.userId))
+      ? new mongoose.Types.ObjectId(String(request.userId))
+      : request.userId;
+    const filter = buildStandardProductQuery(request.query, { seller: sellerObjId });
+    const sort = buildProductSort(request.query.sortBy, "standard");
+
+    const [products, filteredCount, aggArr] = await Promise.all([
+      ProductModel.find(filter)
+        .sort(sort)
+        .populate("seller", "name email role status storeProfile")
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+      ProductModel.countDocuments(filter),
+      ProductModel.aggregate([
+        { $match: { seller: sellerObjId } },
+        {
+          $facet: {
+            stats: [
+              {
+                $group: {
+                  _id: null,
+                  totalCount: { $sum: 1 },
+                  inStockCount: { $sum: { $cond: [{ $gt: [{ $ifNull: ["$countInStock", 0] }, 0] }, 1, 0] } },
+                  lowStockCount: {
+                    $sum: {
+                      $cond: [
+                        { $and: [{ $gt: [{ $ifNull: ["$countInStock", 0] }, 0] }, { $lte: [{ $ifNull: ["$countInStock", 0] }, 5] }] },
+                        1,
+                        0,
+                      ],
+                    },
+                  },
+                  outOfStock: { $sum: { $cond: [{ $lte: [{ $ifNull: ["$countInStock", 0] }, 0] }, 1, 0] } },
+                  featuredCount: { $sum: { $cond: [{ $eq: ["$isFeatured", true] }, 1, 0] } },
+                  discountedCount: { $sum: { $cond: [{ $gt: [{ $ifNull: ["$discount", 0] }, 0] }, 1, 0] } },
+                  totalSales: { $sum: { $ifNull: ["$sale", 0] } },
+                  avgPrice: { $avg: { $ifNull: ["$price", 0] } },
+                  avgRating: { $avg: { $ifNull: ["$rating", 0] } },
+                  totalInventoryValue: {
+                    $sum: { $multiply: [{ $max: [{ $ifNull: ["$countInStock", 0] }, 0] }, { $ifNull: ["$price", 0] }] },
+                  },
+                },
+              },
+            ],
+            brands: [
+              { $match: { brand: { $type: "string", $nin: ["", " "] } } },
+              { $group: { _id: "$brand", count: { $sum: 1 } } },
+              { $sort: { count: -1 } },
+              { $limit: 30 },
+            ],
+          },
+        },
+      ]),
+    ]);
+
+    const raw = aggArr?.[0]?.stats?.[0] || {};
+    const stats = {
+      totalCount: Number(raw.totalCount || 0),
+      inStockCount: Number(raw.inStockCount || 0),
+      lowStockCount: Number(raw.lowStockCount || 0),
+      outOfStock: Number(raw.outOfStock || 0),
+      featuredCount: Number(raw.featuredCount || 0),
+      discountedCount: Number(raw.discountedCount || 0),
+      totalSales: Number(raw.totalSales || 0),
+      avgPrice: Math.round(Number(raw.avgPrice || 0)),
+      avgRating: Number(Number(raw.avgRating || 0).toFixed(1)),
+      totalInventoryValue: Math.round(Number(raw.totalInventoryValue || 0)),
+    };
+    const brands = (aggArr?.[0]?.brands || []).map((b) => b._id).filter(Boolean);
 
     return response.status(200).json({
       error: false,
       success: true,
-      products,
-      total,
-      featuredCount,
-      outOfStock,
-      totalPages: Math.ceil(total / limit),
+      products: applyUserRatingFieldsList(products),
+      total: filteredCount,
+      filteredCount,
+      totalCount: stats.totalCount,
+      inStockCount: stats.inStockCount,
+      lowStockCount: stats.lowStockCount,
+      outOfStock: stats.outOfStock,
+      featuredCount: stats.featuredCount,
+      analytics: stats,
+      brands,
+      totalPages: Math.ceil(filteredCount / limit),
       page,
     });
   } catch (error) {
@@ -2813,6 +3281,8 @@ export async function getProductReviews(request, response) {
       OLDEST: { createdAt: 1 },
       HIGHEST: { rating: -1, createdAt: -1 },
       LOWEST: { rating: 1, createdAt: -1 },
+      HELPFUL: { likesCount: -1, createdAt: -1 },
+      MOST_HELPFUL: { likesCount: -1, createdAt: -1 },
     };
     const sortObj = sortMap[String(sort).toUpperCase()] || sortMap.NEWEST;
 
@@ -2872,7 +3342,7 @@ export async function getProductReviews(request, response) {
     return response.status(200).json({
       error: false,
       success: true,
-      reviews,
+      reviews: formatReviewsWithLikes(reviews, request.userId),
       total,
       filteredTotal,
       avgRating,
@@ -2884,6 +3354,26 @@ export async function getProductReviews(request, response) {
     });
   } catch (error) {
     return response.status(500).json({ error: true, message: error.message || error });
+  }
+}
+
+// POST /api/product/reviews/:id/like — Toggle helpful/like on any review (standard or Go Market)
+export async function toggleReviewLike(request, response) {
+  try {
+    const result = await toggleReviewLikeById(request.params.id, request.userId);
+    return response.status(200).json({
+      error: false,
+      success: true,
+      message: result.liked ? "Review marked helpful" : "Helpful mark removed",
+      ...result,
+    });
+  } catch (error) {
+    const status = Number(error?.statusCode) || 500;
+    return response.status(status).json({
+      error: true,
+      success: false,
+      message: error?.message || "Could not update review like",
+    });
   }
 }
 

@@ -5,8 +5,16 @@ import sendEmailFun from '../config/sendEmail.js';
 import VerificationEmail from '../utils/verifyEmailTemplate.js';
 import generatedAccessToken from '../utils/generatedAccessToken.js';
 import generatedRefreshToken from '../utils/generatedRefreshToken.js';
+import {
+    normalizeEmail,
+    validateUsername,
+    parseIdentifier,
+    buildIdentifierQuery,
+    maskEmailAddress,
+} from '../utils/authIdentifier.js';
 
-const SELLER_COMMISSION_RATE_PERCENT = 20;
+import CommissionConfig from '../models/commissionConfig.model.js';
+import { normalizeCommissionConfig, resolveRoleEffectiveRate } from '../utils/commissionResolver.js';
 import AddressModel from '../models/address.model.js';
 import CartProductModel from '../models/cartProduct.modal.js';
 import MyListModel from '../models/myList.modal.js';
@@ -14,6 +22,7 @@ import OrderModel from '../models/order.model.js';
 import { v2 as cloudinary } from 'cloudinary';
 import fs from 'fs';
 import ReviewModel from '../models/reviews.model.js';
+import { formatReviewsWithLikes } from '../utils/reviewLikes.js';
 import ProductModel from '../models/product.modal.js';
 import { recalculateProductRating } from '../services/productRating.service.js';
 import Market from '../models/market.model.js';
@@ -230,7 +239,7 @@ const sendLoginResponse = async (response, userId) => {
         { last_login_date: new Date() },
         { new: true }
     )
-        .select("_id name email mobile role storeProfile avatar status verify_email signUpWithGoogle address_details preferredMarketId goMarketLocation createdAt")
+        .select("_id name email username mobile role storeProfile avatar status verify_email signUpWithGoogle address_details preferredMarketId goMarketLocation createdAt")
         .populate("address_details")
         .lean();
 
@@ -250,7 +259,9 @@ const sendLoginResponse = async (response, userId) => {
 // ─── Register Controller ──────────────────────────────────────────────────────
 export async function registerUserController(request, response) {
     try {
-        const { name, email, password } = request.body;
+        const { name, password } = request.body;
+        const email = normalizeEmail(request.body.email);
+        const rawUsername = request.body.username;
 
         if (!name || !email || !password) {
             return response.status(400).json({
@@ -260,7 +271,20 @@ export async function registerUserController(request, response) {
             });
         }
 
-        const existingUser = await UserModel.findOne({ email });
+        let validatedUsername = undefined;
+        if (rawUsername !== undefined && rawUsername !== null && String(rawUsername).trim() !== '') {
+            const check = validateUsername(rawUsername);
+            if (!check.valid) {
+                return response.status(400).json({
+                    message: check.error,
+                    error: true,
+                    success: false,
+                });
+            }
+            validatedUsername = check.username;
+        }
+
+        const existingUser = await UserModel.findOne(buildIdentifierQuery(email));
         if (existingUser) {
             // Agar user verify ho chuka hai → error return karo
             if (existingUser.verify_email === true) {
@@ -276,6 +300,17 @@ export async function registerUserController(request, response) {
             await UserModel.findByIdAndDelete(existingUser._id);
         }
 
+        if (validatedUsername) {
+            const takenUsername = await UserModel.findOne({ username: validatedUsername }).select('_id').lean();
+            if (takenUsername) {
+                return response.status(400).json({
+                    message: "Username is already taken. Please choose another.",
+                    error: true,
+                    success: false,
+                });
+            }
+        }
+
         // Generate 6-digit OTP
         const verifyCode = Math.floor(100000 + Math.random() * 900000).toString();
 
@@ -284,6 +319,7 @@ export async function registerUserController(request, response) {
 
         const user = new UserModel({
             email,
+            username: validatedUsername,
             password: hashPassword,
             name,
             otp: verifyCode,
@@ -306,6 +342,12 @@ export async function registerUserController(request, response) {
             message: emailSent
                 ? "Registered successfully! Please check your email to verify your account."
                 : "Registered successfully! OTP email could not be sent — use Resend OTP on the verify page.",
+            data: {
+                email: user.email,
+                username: user.username || "",
+                maskedEmail: maskEmailAddress(user.email),
+                emailSent,
+            },
         });
 
     } catch (error) {
@@ -322,17 +364,18 @@ export async function registerUserController(request, response) {
 // Route: POST /api/user/verify-email   ← frontend dono jagah yahi call karta hai
 export async function verifyEmailController(request, response) {
     try {
-        const { email, otp } = request.body;
+        const query = buildIdentifierQuery(request.body);
+        const { otp } = request.body;
 
-        if (!email || !otp) {
+        if (!query || !otp) {
             return response.status(400).json({
                 error: true,
                 success: false,
-                message: "Email and OTP are required"
+                message: "Email/username and OTP are required"
             });
         }
 
-        const user = await UserModel.findOne({ email });
+        const user = await UserModel.findOne(query);
         if (!user) {
             return response.status(400).json({ error: true, success: false, message: "User not found" });
         }
@@ -360,7 +403,7 @@ export async function verifyEmailController(request, response) {
             const expiresAt = Date.now() + SESSION_DURATION_MS;
 
             const safeUser = await UserModel.findById(user._id)
-                .select("_id name email mobile role storeProfile avatar status verify_email signUpWithGoogle address_details preferredMarketId goMarketLocation createdAt")
+                .select("_id name email username mobile role storeProfile avatar status verify_email signUpWithGoogle address_details preferredMarketId goMarketLocation createdAt")
                 .populate("address_details")
                 .lean();
 
@@ -383,6 +426,7 @@ export async function verifyEmailController(request, response) {
                         _id: user._id,
                         name: user.name,
                         email: user.email,
+                        username: user.username || "",
                         role: user.role,
                         storeProfile: user.storeProfile,
                     }
@@ -409,27 +453,28 @@ export async function verifyEmailController(request, response) {
 // Route: POST /api/user/resend-otp
 export async function resendOtpController(request, response) {
     try {
-        const { email } = request.body;
+        const query = buildIdentifierQuery(request.body);
+        const actionType = String(request.body?.actionType || "").trim().toLowerCase();
 
-        if (!email) {
+        if (!query) {
             return response.status(400).json({
                 error: true,
                 success: false,
-                message: "Email is required"
+                message: "Email or username is required"
             });
         }
 
-        const user = await UserModel.findOne({ email });
+        const user = await UserModel.findOne(query);
 
         if (!user) {
             return response.status(404).json({
                 error: true,
                 success: false,
-                message: "User not found with this email"
+                message: "User not found with this email or username"
             });
         }
 
-        if (user.verify_email === true) {
+        if (actionType !== "forgot-password" && user.verify_email === true) {
             return response.status(400).json({
                 error: true,
                 success: false,
@@ -440,13 +485,19 @@ export async function resendOtpController(request, response) {
         const newOtp = Math.floor(100000 + Math.random() * 900000).toString();
         user.otp        = newOtp;
         user.otpExpires = Date.now() + 10 * 60 * 1000;
+        if (actionType === "forgot-password") {
+            user.password_reset_verified_until = null;
+        }
         await user.save();
 
         const emailSent = await sendVerificationOtpEmail({
-            email,
+            email: user.email,
             name: user.name,
             otp: newOtp,
-            subject: `Your new OTP – ${process.env.STORE_NAME || 'MyStore'}`,
+            subject:
+                actionType === "forgot-password"
+                    ? `Password Reset OTP – ${process.env.STORE_NAME || 'Zeedaddy'}`
+                    : `Your new OTP – ${process.env.STORE_NAME || 'Zeedaddy'}`,
         });
 
         if (!emailSent) {
@@ -460,7 +511,12 @@ export async function resendOtpController(request, response) {
         return response.status(200).json({
             error: false,
             success: true,
-            message: "New OTP sent to your email!"
+            message: "New OTP sent to your registered email!",
+            data: {
+                email: user.email,
+                username: user.username || "",
+                maskedEmail: maskEmailAddress(user.email),
+            },
         });
 
     } catch (error) {
@@ -607,9 +663,17 @@ export async function authWithGoogle(request, response) {
 // ─── Login Controller ─────────────────────────────────────────────────────────
 export async function loginUserController(request, response) {
     try {
-        const { email, password } = request.body;
+        const parsed = parseIdentifier(request.body);
+        const { password } = request.body;
 
-        const user = await UserModel.findOne({ email });
+        if (!parsed.normalized || !password) {
+            return response.status(400).json({
+                message: "Please provide email/username and password",
+                error: true, success: false
+            });
+        }
+
+        const user = await UserModel.findOne(buildIdentifierQuery(parsed.normalized));
 
         if (!user) {
             return response.status(400).json({
@@ -628,7 +692,12 @@ export async function loginUserController(request, response) {
         if (user.verify_email !== true) {
             return response.status(400).json({
                 message: "Your email is not verified yet. Please verify your email first.",
-                error: true, success: false
+                error: true,
+                success: false,
+                needsVerification: true,
+                email: user.email,
+                username: user.username || "",
+                maskedEmail: maskEmailAddress(user.email),
             });
         }
 
@@ -1322,31 +1391,55 @@ export async function logoutController(request, response) {
 // ─── Forgot Password ──────────────────────────────────────────────────────────
 export async function forgotPasswordController(request, response) {
     try {
-        const { email } = request.body;
-        const user = await UserModel.findOne({ email });
+        const query = buildIdentifierQuery(request.body);
+        if (!query) {
+            return response.status(400).json({
+                message: "Please provide your email or username",
+                error: true, success: false
+            });
+        }
+
+        const user = await UserModel.findOne(query);
 
         if (!user) {
             return response.status(400).json({
-                message: "Email not available",
+                message: "No account found with this email or username",
                 error: true, success: false
             });
         }
 
         const verifyCode = Math.floor(100000 + Math.random() * 900000).toString();
         user.otp        = verifyCode;
-        user.otpExpires = Date.now() + 600000;
+        user.otpExpires = Date.now() + 10 * 60 * 1000;
+        user.password_reset_verified_until = null;
         await user.save();
 
-        await sendEmailFun({
-            sendTo: email,
-            subject: `Password Reset OTP – ${process.env.STORE_NAME || 'MyStore'}`,
-            text: `Your OTP is: ${verifyCode}`,
+        if (process.env.NODE_ENV === 'development') {
+            console.log('🔑 DEV Forgot Password OTP for', user.email, '→', verifyCode);
+        }
+
+        const emailSent = await sendEmailFun({
+            sendTo: user.email,
+            subject: `Password Reset OTP – ${process.env.STORE_NAME || 'Zeedaddy'}`,
+            text: `Your OTP is: ${verifyCode}. It expires in 10 minutes.`,
             html: VerificationEmail(user.name, verifyCode)
         });
 
+        if (!emailSent) {
+            return response.status(500).json({
+                message: "Could not send OTP email. Please try again in a moment.",
+                error: true, success: false
+            });
+        }
+
         return response.json({
-            message: "OTP sent to your email",
-            error: false, success: true
+            message: "OTP sent to your registered email",
+            error: false, success: true,
+            data: {
+                email: user.email,
+                username: user.username || "",
+                maskedEmail: maskEmailAddress(user.email),
+            }
         });
 
     } catch (error) {
@@ -1359,48 +1452,54 @@ export async function forgotPasswordController(request, response) {
 
 
 // ─── Verify Forgot Password OTP ──────────────────────────────────────────────
-// Route: POST /api/user/verify-forgot-password-otp
+// Route: POST /api/user/verify-forgot-password-otp (and alias /api/user/verify-otp)
 export async function verifyForgotPasswordOtp(request, response) {
     try {
-        const { email, otp } = request.body;
+        const query = buildIdentifierQuery(request.body);
+        const { otp } = request.body;
 
-        if (!email || !otp) {
+        if (!query || !otp) {
             return response.status(400).json({
-                message: "Provide required field email, otp.",
+                message: "Provide required fields email/username and otp.",
                 error: true, success: false
             });
         }
 
-        const user = await UserModel.findOne({ email });
+        const user = await UserModel.findOne(query);
 
         if (!user) {
             return response.status(400).json({
-                message: "Email not available",
+                message: "Account not found",
                 error: true, success: false
             });
         }
 
-        if (otp !== user.otp) {
+        if (String(otp).trim() !== String(user.otp)) {
             return response.status(400).json({
                 message: "Invalid OTP",
                 error: true, success: false
             });
         }
 
-        if (user.otpExpires < Date.now()) {
+        if (!user.otpExpires || user.otpExpires < Date.now()) {
             return response.status(400).json({
                 message: "OTP is expired",
                 error: true, success: false
             });
         }
 
-        user.otp        = "";
-        user.otpExpires = "";
+        user.otp        = null;
+        user.otpExpires = null;
+        user.password_reset_verified_until = new Date(Date.now() + 15 * 60 * 1000);
         await user.save();
 
         return response.status(200).json({
             message: "OTP verified successfully",
-            error: false, success: true
+            error: false, success: true,
+            data: {
+                email: user.email,
+                username: user.username || "",
+            }
         });
 
     } catch (error) {
@@ -1415,28 +1514,55 @@ export async function verifyForgotPasswordOtp(request, response) {
 // ─── Reset Password ───────────────────────────────────────────────────────────
 export async function resetpassword(request, response) {
     try {
-        const { email, oldPassword, newPassword, confirmPassword } = request.body;
+        const query = buildIdentifierQuery(request.body);
+        const { oldPassword, newPassword, otp } = request.body;
+        const confirmPassword = request.body.confirmPassword ?? newPassword;
 
-        if (!email || !newPassword || !confirmPassword) {
+        if (!query || !newPassword || !confirmPassword) {
             return response.status(400).json({
                 error: true, success: false,
-                message: "Provide required fields email, newPassword, confirmPassword"
+                message: "Provide required fields email/username, newPassword, confirmPassword"
             });
         }
 
-        const user = await UserModel.findOne({ email });
+        if (String(newPassword).length < 6) {
+            return response.status(400).json({
+                error: true, success: false,
+                message: "Password must be at least 6 characters long"
+            });
+        }
+
+        const user = await UserModel.findOne(query);
         if (!user) {
             return response.status(400).json({
-                message: "Email is not available",
+                message: "Account not found",
                 error: true, success: false
             });
         }
 
-        if (user?.signUpWithGoogle === false) {
-            const checkPassword = await bcryptjs.compare(oldPassword, user.password);
-            if (!checkPassword) {
+        if (oldPassword !== undefined && oldPassword !== null && oldPassword !== "") {
+            if (user?.signUpWithGoogle === false) {
+                const checkPassword = await bcryptjs.compare(oldPassword, user.password);
+                if (!checkPassword) {
+                    return response.status(400).json({
+                        message: "Your old password is wrong",
+                        error: true, success: false,
+                    });
+                }
+            }
+        } else {
+            const hasValidResetWindow =
+                user.password_reset_verified_until &&
+                new Date(user.password_reset_verified_until).getTime() > Date.now();
+            const hasValidOtp =
+                otp &&
+                String(otp).trim() === String(user.otp) &&
+                user.otpExpires &&
+                new Date(user.otpExpires).getTime() > Date.now();
+
+            if (!hasValidResetWindow && !hasValidOtp) {
                 return response.status(400).json({
-                    message: "Your old password is wrong",
+                    message: "OTP verification expired. Please verify OTP again.",
                     error: true, success: false,
                 });
             }
@@ -1454,6 +1580,9 @@ export async function resetpassword(request, response) {
 
         user.password        = hashPassword;
         user.signUpWithGoogle = false;
+        user.password_reset_verified_until = null;
+        user.otp = null;
+        user.otpExpires = null;
         await user.save();
 
         return response.json({
@@ -1473,20 +1602,45 @@ export async function resetpassword(request, response) {
 // ─── Change Password ──────────────────────────────────────────────────────────
 export async function changePasswordController(request, response) {
     try {
-        const { email, newPassword, confirmPassword } = request.body;
+        const query = buildIdentifierQuery(request.body);
+        const { newPassword, otp } = request.body;
+        const confirmPassword = request.body.confirmPassword ?? newPassword;
 
-        if (!email || !newPassword || !confirmPassword) {
+        if (!query || !newPassword || !confirmPassword) {
             return response.status(400).json({
                 error: true, success: false,
-                message: "Provide required fields email, newPassword, confirmPassword"
+                message: "Provide required fields email/username, newPassword, confirmPassword"
             });
         }
 
-        const user = await UserModel.findOne({ email });
+        if (String(newPassword).length < 6) {
+            return response.status(400).json({
+                error: true, success: false,
+                message: "Password must be at least 6 characters long"
+            });
+        }
+
+        const user = await UserModel.findOne(query);
         if (!user) {
             return response.status(400).json({
-                message: "Email is not available",
+                message: "Account not found",
                 error: true, success: false
+            });
+        }
+
+        const hasValidResetWindow =
+            user.password_reset_verified_until &&
+            new Date(user.password_reset_verified_until).getTime() > Date.now();
+        const hasValidOtp =
+            otp &&
+            String(otp).trim() === String(user.otp) &&
+            user.otpExpires &&
+            new Date(user.otpExpires).getTime() > Date.now();
+
+        if (!hasValidResetWindow && !hasValidOtp) {
+            return response.status(400).json({
+                message: "OTP verification expired. Please request a new OTP.",
+                error: true, success: false,
             });
         }
 
@@ -1502,6 +1656,9 @@ export async function changePasswordController(request, response) {
 
         user.password        = hashPassword;
         user.signUpWithGoogle = false;
+        user.password_reset_verified_until = null;
+        user.otp = null;
+        user.otpExpires = null;
         await user.save();
 
         return response.json({
@@ -1753,14 +1910,42 @@ export async function removeImageFromCloudinary(request, response) {
 export async function updateUserDetails(request, response) {
     try {
         const userId = request.userId;
-        const { name, email, mobile } = request.body;
+        const { name, email, mobile, username } = request.body;
 
         const userExist = await UserModel.findById(userId);
         if (!userExist) return response.status(400).send('The user cannot be Updated!');
 
+        const updatePayload = { name, mobile, email: email ? normalizeEmail(email) : userExist.email };
+
+        if (username !== undefined) {
+            const rawTrimmed = String(username || '').trim();
+            if (rawTrimmed !== '') {
+                const check = validateUsername(rawTrimmed);
+                if (!check.valid) {
+                    return response.status(400).json({
+                        message: check.error,
+                        error: true,
+                        success: false,
+                    });
+                }
+                const taken = await UserModel.findOne({
+                    username: check.username,
+                    _id: { $ne: userId },
+                }).select('_id').lean();
+                if (taken) {
+                    return response.status(400).json({
+                        message: "Username is already taken. Please choose another.",
+                        error: true,
+                        success: false,
+                    });
+                }
+                updatePayload.username = check.username;
+            }
+        }
+
         const updateUser = await UserModel.findByIdAndUpdate(
             userId,
-            { name, mobile, email },
+            updatePayload,
             { new: true }
         );
 
@@ -1768,11 +1953,13 @@ export async function updateUserDetails(request, response) {
             message: "User Updated successfully",
             error: false, success: true,
             user: {
-                name:   updateUser?.name,
-                _id:    updateUser?._id,
-                email:  updateUser?.email,
-                mobile: updateUser?.mobile,
-                avatar: updateUser?.avatar
+                name:     updateUser?.name,
+                _id:      updateUser?._id,
+                email:    updateUser?.email,
+                username: updateUser?.username || "",
+                mobile:   updateUser?.mobile,
+                avatar:   updateUser?.avatar,
+                role:     updateUser?.role,
             }
         });
 
@@ -1934,7 +2121,7 @@ export async function getReviews(request, response) {
         return response.status(200).json({
             error: false,
             success: true,
-            reviews,
+            reviews: formatReviewsWithLikes(reviews, request.userId),
             total,
             avgRating,
             pagination: {
@@ -2190,12 +2377,16 @@ export async function getCommissionOverview(request, response) {
         const pendingAmount = allTransactions
             .filter((transaction) => transaction.status === "PENDING")
             .reduce((total, transaction) => total + (Number(transaction.amount) || 0), 0);
+        const commissionConfigDoc = await CommissionConfig.findOne({ key: 'default' }).lean();
+        const commissionConfig = normalizeCommissionConfig(commissionConfigDoc);
+        const { rate: effectiveCommissionRate } = resolveRoleEffectiveRate(commissionConfig, user.role);
+
         return response.status(200).json({
             error: false,
             success: true,
             role: user.role,
             wallet: user.wallet,
-            commissionRate: SELLER_COMMISSION_RATE_PERCENT,
+            commissionRate: effectiveCommissionRate,
             summary: { transactionCount: allTransactions.length, pendingAmount },
             transactions,
             ...(isPaginated ? {
@@ -2506,10 +2697,11 @@ export async function registerSellerController(request, response) {
     try {
         
             const {
-            name, email, password, mobile, role, marketId,
+            name, username: rawUsername, password, mobile, role, marketId,
             storeName, storeLocation, storeContact, storeDescription, shopBanner, drivingLicense,
             accountHolderName, bankName, accountNumber, ifscCode
         } = request.body;
+        const email = normalizeEmail(request.body.email);
 
         const sellerRole = normalizePublicSellerRole(role);
         const contactNumber = storeContact || mobile;
@@ -2522,19 +2714,48 @@ export async function registerSellerController(request, response) {
             });
         }
 
-        const existingUser = await UserModel.findOne({ email });
+        let validatedUsername = undefined;
+        if (rawUsername !== undefined && rawUsername !== null && String(rawUsername).trim() !== '') {
+            const check = validateUsername(rawUsername);
+            if (!check.valid) {
+                return response.status(400).json({
+                    message: check.error,
+                    error: true,
+                    success: false,
+                });
+            }
+            validatedUsername = check.username;
+        }
+
+        const existingUser = await UserModel.findOne(buildIdentifierQuery(email));
+
+        if (validatedUsername) {
+            const takenUsername = await UserModel.findOne({
+                username: validatedUsername,
+                ...(existingUser ? { _id: { $ne: existingUser._id } } : {}),
+            }).select('_id').lean();
+            if (takenUsername) {
+                return response.status(400).json({
+                    message: "Username is already taken. Please choose another.",
+                    error: true,
+                    success: false,
+                });
+            }
+        }
+
         if (existingUser) {
             if (existingUser.verify_email === false) {
                 const newOtp = Math.floor(100000 + Math.random() * 900000).toString();
+                if (validatedUsername) existingUser.username = validatedUsername;
                 existingUser.otp = newOtp;
                 existingUser.otpExpires = Date.now() + 10 * 60 * 1000;
                 await existingUser.save();
 
                 const emailSent = await sendVerificationOtpEmail({
-                    email,
+                    email: existingUser.email,
                     name: existingUser.name,
                     otp: newOtp,
-                    subject: `Verify your seller email – ${process.env.STORE_NAME || 'MyStore'}`,
+                    subject: `Verify your seller email – ${process.env.STORE_NAME || 'Zeedaddy'}`,
                 });
 
                 return response.status(200).json({
@@ -2543,7 +2764,12 @@ export async function registerSellerController(request, response) {
                     message: emailSent
                         ? "OTP resent! Please check your email to verify your account."
                         : "Account exists but OTP email could not be sent — use Resend OTP on the verify page.",
-                    data: { email: existingUser.email },
+                    data: {
+                        email: existingUser.email,
+                        username: existingUser.username || "",
+                        maskedEmail: maskEmailAddress(existingUser.email),
+                        emailSent,
+                    },
                 });
             }
 
@@ -2570,6 +2796,7 @@ export async function registerSellerController(request, response) {
 
         const seller = new UserModel({
             email,
+            username: validatedUsername,
             password: hashPassword,
             name,
             mobile,
@@ -2613,19 +2840,27 @@ export async function registerSellerController(request, response) {
         });
 
         const emailSent = await sendVerificationOtpEmail({
-            email,
+            email: seller.email,
             name,
             otp: verifyCode,
-            subject: `Verify your seller email – ${process.env.STORE_NAME || 'MyStore'}`,
+            subject: `Verify your seller email – ${process.env.STORE_NAME || 'Zeedaddy'}`,
         });
 
         return response.status(200).json({
             success: true,
             error: false,
             message: emailSent
-                ? "Seller registered successfully! Please verify your email OTP to open your panel."
-                : "Seller registered! OTP email could not be sent — use Resend OTP on the verify page.",
-            data: { email: seller.email, role: sellerRole, sellerId: seller._id, goMarket }
+                ? "Registered successfully! Please verify the OTP sent to your email."
+                : "Registered! OTP email could not be sent — use Resend OTP on the verify page.",
+            data: {
+                email: seller.email,
+                username: seller.username || "",
+                maskedEmail: maskEmailAddress(seller.email),
+                role: sellerRole,
+                sellerId: seller._id,
+                goMarket,
+                emailSent,
+            }
         });
 
     } catch (error) {

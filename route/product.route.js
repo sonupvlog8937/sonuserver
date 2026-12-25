@@ -1,10 +1,11 @@
 import { Router } from 'express';
 import auth from '../middlewares/auth.js';
+import optionalAuth from '../middlewares/optionalAuth.js';
 import upload from '../middlewares/multer.js';
 import authorizeRole from '../middlewares/authorizeRole.js';
 import {
   createProduct,
-  createProductRAMS, addReview, getProductReviews, deleteReview,
+  createProductRAMS, addReview, getProductReviews, deleteReview, toggleReviewLike,
   deleteMultipleProduct, deleteProduct, deleteProductRAMS,
   getAllFeaturedProducts, getAllProducts, getAllProductsByCatId,
   getAllProductsByCatName, getAllProductsByPrice, getAllProductsByRating,
@@ -20,6 +21,8 @@ import {
   getSellerProducts, getProductsBySellerPublic, getSellerDashboardStats,
   updateSponsoredProductStatus,
   updateProductBadge,
+  updateProductStock,
+  updateFeaturedProductStatus,
 } from '../controllers/product.controller.js';
 import {
   patchGroceryStock,
@@ -46,7 +49,7 @@ const GO_MARKET_SHOP_SELLERS = [
 
 // All seller roles (for endpoints that work with any seller type)
 const ANY_SELLER_ROLES = [
-  'SELLER', 'GROCERY_SELLER', 'RESTAURANT_SELLER',
+  'SELLER', 'MARKET_SELLER', 'GROCERY_SELLER', 'RESTAURANT_SELLER',
   'FASHION_SELLER', 'ELECTRONICS_SELLER', 'MEDICAL_SELLER', 'BEAUTY_SELLER',
   'HOME_KITCHEN_SELLER', 'GIFTS_TOYS_SELLER', 'BOOKS_STATIONERY_SELLER',
   'JEWELLERY_SELLER', 'HARDWARE_SELLER', 'AUTOMOBILE_SELLER'
@@ -86,10 +89,13 @@ productRouter.patch('/seller/item-availability/:id', auth, authorizeRole('RESTAU
 productRouter.get('/store/:sellerId',        getProductsBySellerPublic);
 productRouter.patch('/sponsored/:id', auth, authorizeRole('ADMIN'), updateSponsoredProductStatus);
 productRouter.patch('/badge/:id',     auth, authorizeRole('ADMIN'), updateProductBadge);
+productRouter.patch('/stock/:id',     auth, authorizeRole('ADMIN', 'SELLER'), updateProductStock);
+productRouter.patch('/featured/:id',  auth, authorizeRole(...ALL_SELLER_ROLES), updateFeaturedProductStatus);
 
 // ─── REVIEW ROUTES ────────────────────────────────────────────────────────────
 productRouter.post('/reviews/add',       auth,                        addReview);
-productRouter.get('/reviews/:productId',                              getProductReviews);
+productRouter.get('/reviews/:productId', optionalAuth,                getProductReviews);
+productRouter.post('/reviews/:id/like',  auth,                        toggleReviewLike);
 productRouter.delete('/reviews/:id',     auth, authorizeRole('ADMIN'), deleteReview);
 
 // ─── FILTER / SORT / SEARCH ───────────────────────────────────────────────────

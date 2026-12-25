@@ -1,4 +1,5 @@
 import crypto from "crypto";
+import mongoose from "mongoose";
 import OrderModel from "../models/order.model.js";
 import ProductModel from '../models/product.modal.js';
 import UserModel from '../models/user.model.js';
@@ -14,15 +15,24 @@ import sendEmailFun from "../config/sendEmail.js";
 import { getRazorpayCredentials } from "./payment.controller.js";
 import { calculateGoMarketFees, isGoMarketOrder } from "../utils/goMarketPricing.js";
 import AppSettings from "../models/appSettings.model.js";
+import CommissionConfig from "../models/commissionConfig.model.js";
+import {
+    normalizeCommissionConfig,
+    resolveItemCommissionRate,
+    calculateCommissionAmount,
+} from "../utils/commissionResolver.js";
 import CategoryModel from "../models/category.modal.js";
 import ReviewModel from "../models/reviews.model.js";
 import CouponModel from "../models/coupon.model.js";
 import { haversineKm, resolveCoordPair, formatDistanceKm } from "../utils/geoCoords.js";
 import { sendFast2SMS } from "./user.controller.js";
 import { normalizeOrderStatus } from "../utils/orderStatus.js";
-
-const SELLER_COMMISSION_RATE_PERCENT = 20;
-const SELLER_COMMISSION_RATE = SELLER_COMMISSION_RATE_PERCENT / 100;
+import {
+    buildLastNDaysBuckets,
+    getStartOfDaysAgo,
+    mergeDailySeries,
+    buildPaymentSplit,
+} from "../utils/dashboardSeries.js";
 
 const ADMIN_DASHBOARD_CACHE_TTL_MS = 20 * 1000;
 let adminDashboardCache = { data: null, expiresAt: 0 };
@@ -351,17 +361,122 @@ const applySellerCommission = async (order) => {
     if (!order?._id) return;
     if (order.sellerCommissionCredited) return;
 
+    const orderProducts = Array.isArray(order.products) ? order.products : [];
+    const validProductIds = [
+        ...new Set(
+            orderProducts
+                .map((item) => item?.productId)
+                .filter((id) => id && mongoose.Types.ObjectId.isValid(String(id)))
+                .map(String)
+        ),
+    ];
+    const validSellerIds = [
+        ...new Set(
+            orderProducts
+                .map((item) => (item?.sellerId ? String(item.sellerId?._id || item.sellerId) : null))
+                .filter((id) => id && mongoose.Types.ObjectId.isValid(id))
+        ),
+    ];
+
+    const [configDoc, marketProducts, groceryProducts, restaurantItems, sellers] = await Promise.all([
+        CommissionConfig.findOne({ key: "default" }).lean(),
+        validProductIds.length
+            ? ProductModel.find({ _id: { $in: validProductIds } })
+                .select("_id catId subCatId thirdsubCatId category seller")
+                .lean()
+            : [],
+        validProductIds.length
+            ? GroceryProduct.find({ _id: { $in: validProductIds } })
+                .select("_id categoryId subCategoryId subSubCategoryId shopId")
+                .populate({ path: "shopId", select: "shopType" })
+                .lean()
+            : [],
+        validProductIds.length
+            ? RestaurantItem.find({ _id: { $in: validProductIds } })
+                .select("_id categoryId subCategoryId subSubCategoryId")
+                .lean()
+            : [],
+        validSellerIds.length
+            ? UserModel.find({ _id: { $in: validSellerIds } }).select("_id role").lean()
+            : [],
+    ]);
+
+    const config = normalizeCommissionConfig(configDoc);
+    const marketProductMap = new Map(marketProducts.map((p) => [String(p._id), p]));
+    const groceryProductMap = new Map(groceryProducts.map((p) => [String(p._id), p]));
+    const restaurantItemMap = new Map(restaurantItems.map((p) => [String(p._id), p]));
+    const sellerRoleMap = new Map(sellers.map((s) => [String(s._id), s.role]));
+
     const commissionBySeller = new Map();
 
-    for (const item of order.products || []) {
-        const sellerId = item?.sellerId ? String(item.sellerId) : null;
+    for (const item of orderProducts) {
+        const sellerId = item?.sellerId ? String(item.sellerId?._id || item.sellerId) : null;
         if (!sellerId) continue;
+
+        const productIdStr = item?.productId ? String(item.productId) : null;
+        const groceryProd = productIdStr ? groceryProductMap.get(productIdStr) : null;
+        const restaurantItem = productIdStr ? restaurantItemMap.get(productIdStr) : null;
+        const standardProd = productIdStr ? marketProductMap.get(productIdStr) : null;
+        const sellerRole = sellerRoleMap.get(sellerId) || null;
+
+        let resolutionInput;
+        if (groceryProd) {
+            resolutionInput = {
+                config,
+                isGoMarket: true,
+                goMarketType: groceryProd?.shopId?.shopType || "grocery",
+                goMarketCategoryId: groceryProd.categoryId,
+                goMarketSubCategoryId: groceryProd.subCategoryId,
+                goMarketSubSubCategoryId: groceryProd.subSubCategoryId,
+                sellerRole,
+            };
+        } else if (restaurantItem) {
+            resolutionInput = {
+                config,
+                isGoMarket: true,
+                goMarketType: "restaurant",
+                goMarketCategoryId: restaurantItem.categoryId,
+                goMarketSubCategoryId: restaurantItem.subCategoryId,
+                goMarketSubSubCategoryId: restaurantItem.subSubCategoryId,
+                sellerRole,
+            };
+        } else if (standardProd) {
+            resolutionInput = {
+                config,
+                isGoMarket: false,
+                standardCatId: standardProd.catId || standardProd.category || null,
+                standardSubCatId: standardProd.subCatId || null,
+                standardThirdSubCatId: standardProd.thirdsubCatId || null,
+                sellerRole,
+            };
+        } else {
+            resolutionInput = {
+                config,
+                isGoMarket: order?.goMarketData?.orderType === "go_market" || isGoMarketOrder([item]),
+                sellerRole,
+            };
+        }
+
+        const { rate } = resolveItemCommissionRate(resolutionInput);
         const subTotal = Number(item?.subTotal || (Number(item?.price || 0) * Number(item?.quantity || 1)));
-        const commission = Number((subTotal * SELLER_COMMISSION_RATE).toFixed(2));
-        commissionBySeller.set(sellerId, (commissionBySeller.get(sellerId) || 0) + commission);
+        const commission = calculateCommissionAmount(subTotal, rate);
+
+        const existing = commissionBySeller.get(sellerId) || { amount: 0, rates: new Set() };
+        existing.amount += commission;
+        existing.rates.add(rate);
+        commissionBySeller.set(sellerId, existing);
     }
 
-    for (const [sellerId, commissionAmount] of commissionBySeller.entries()) {
+    for (const [sellerId, entry] of commissionBySeller.entries()) {
+        const commissionAmount = Number(entry.amount.toFixed(2));
+        if (commissionAmount <= 0) continue;
+
+        const rateList = [...entry.rates].sort((a, b) => a - b);
+        const note =
+            rateList.length === 1
+                ? `${rateList[0]}% commission charged for delivered order ${order._id}`
+                : `Commission (${rateList.map((r) => `${r}%`).join(", ")}) charged for delivered order ${order._id}`;
+
         await UserModel.findOneAndUpdate({
             _id: sellerId,
             "walletTransactions.referenceId": { $ne: String(order._id) },
@@ -375,7 +490,7 @@ const applySellerCommission = async (order) => {
                     type: "COMMISSION",
                     amount: commissionAmount,
                     status: "APPROVED",
-                    note: `${SELLER_COMMISSION_RATE_PERCENT}% commission charged for delivered order ${order._id}`,
+                    note,
                     referenceId: String(order._id),
                 },
             },
@@ -1703,6 +1818,8 @@ export async function getAdminDashboardSummaryController(request, response) {
         const startOfMonth = new Date(currentYear, now.getMonth(), 1);
         const startOfYear = new Date(currentYear, 0, 1);
         const startOfNextYear = new Date(currentYear + 1, 0, 1);
+        const sevenDaysAgo = getStartOfDaysAgo(7, now);
+        const dayBuckets = buildLastNDaysBuckets(7, now);
 
         const [
             orderAggArr,
@@ -1825,6 +1942,29 @@ export async function getAdminDashboardSummaryController(request, response) {
                             {
                                 $group: {
                                     _id: "$_isCod",
+                                    count: { $sum: 1 },
+                                    revenue: { $sum: "$_amt" },
+                                },
+                            },
+                        ],
+                        last7Days: [
+                            { $match: { createdAt: { $gte: sevenDaysAgo } } },
+                            {
+                                $group: {
+                                    _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } },
+                                    TotalSales: { $sum: "$_amt" },
+                                    OrderCount: { $sum: 1 },
+                                    DeliveredCount: {
+                                        $sum: { $cond: [{ $eq: ["$_statusLower", "delivered"] }, 1, 0] },
+                                    },
+                                },
+                            },
+                            { $sort: { _id: 1 } },
+                        ],
+                        channelSplit: [
+                            {
+                                $group: {
+                                    _id: { $eq: [{ $ifNull: ["$goMarketData.orderType", "standard"] }, "go_market"] },
                                     count: { $sum: 1 },
                                     revenue: { $sum: "$_amt" },
                                 },
@@ -2026,18 +2166,22 @@ export async function getAdminDashboardSummaryController(request, response) {
         const monthlySalesMap = new Map(
             (orderAggArr?.[0]?.monthly || []).map((m) => [m._id, m])
         );
-        const paymentSplitArr = orderAggArr?.[0]?.paymentSplit || [];
-        let codCount = 0;
-        let codRevenue = 0;
-        let onlineCount = 0;
-        let onlineRevenue = 0;
-        for (const row of paymentSplitArr) {
+        const { codCount, codRevenue, onlineCount, onlineRevenue } = buildPaymentSplit(
+            orderAggArr?.[0]?.paymentSplit || []
+        );
+        const last7Days = mergeDailySeries(dayBuckets, orderAggArr?.[0]?.last7Days || []);
+        const channelRows = orderAggArr?.[0]?.channelSplit || [];
+        let goMarketOrders = 0;
+        let goMarketRevenue = 0;
+        let standardOrders = 0;
+        let standardRevenue = 0;
+        for (const row of channelRows) {
             if (row?._id === true) {
-                codCount = Number(row.count || 0);
-                codRevenue = Number(row.revenue || 0);
+                goMarketOrders = Number(row.count || 0);
+                goMarketRevenue = Math.round(Number(row.revenue || 0));
             } else {
-                onlineCount = Number(row.count || 0);
-                onlineRevenue = Number(row.revenue || 0);
+                standardOrders = Number(row.count || 0);
+                standardRevenue = Math.round(Number(row.revenue || 0));
             }
         }
 
@@ -2106,6 +2250,13 @@ export async function getAdminDashboardSummaryController(request, response) {
                 onlineCount,
                 onlineRevenue: Math.round(onlineRevenue),
             },
+            channelSplit: {
+                goMarketOrders,
+                goMarketRevenue,
+                standardOrders,
+                standardRevenue,
+            },
+            last7Days,
             monthlySeries,
             reviews: {
                 total: revTotal,
@@ -2154,6 +2305,7 @@ export async function getSellerDashboardStats(request, response) {
 
         let totalProducts = 0;
         let orderQuery;
+        let marketMeta = null;
 
         if (isMarketSeller) {
             // Market seller: stats cover the whole assigned market
@@ -2173,6 +2325,10 @@ export async function getSellerDashboardStats(request, response) {
                 marketSellerIds.length ? ProductModel.countDocuments({ seller: { $in: marketSellerIds } }) : 0,
             ]);
             totalProducts = groceryCount + restaurantCount + marketProductCount;
+            marketMeta = {
+                shopsCount: shops.length,
+                restaurantsCount: restaurants.length,
+            };
 
             orderQuery = marketId ? marketOrderFilter(marketId, marketSellerIds) : { _id: null };
         } else {
@@ -2188,83 +2344,151 @@ export async function getSellerDashboardStats(request, response) {
         // 2. Fast MongoDB aggregation instead of loading all order documents
         const now = new Date();
         const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+        const sevenDaysAgo = getStartOfDaysAgo(7, now);
+        const dayBuckets = buildLastNDaysBuckets(7, now);
 
-        const aggResult = await OrderModel.aggregate([
-            { $match: orderQuery },
-            {
-                $addFields: {
-                    _statusLower: { $toLower: { $ifNull: ["$order_status", ""] } },
-                    _amt: { $ifNull: ["$totalAmt", 0] },
+        const [aggResult, recentOrders, lowStockList] = await Promise.all([
+            OrderModel.aggregate([
+                { $match: orderQuery },
+                {
+                    $addFields: {
+                        _statusLower: { $toLower: { $ifNull: ["$order_status", ""] } },
+                        _amt: { $ifNull: ["$totalAmt", 0] },
+                        _isCod: {
+                            $or: [
+                                { $eq: [{ $ifNull: ["$paymentId", ""] }, ""] },
+                                {
+                                    $regexMatch: {
+                                        input: { $ifNull: ["$payment_status", ""] },
+                                        regex: /cash|cod/i,
+                                    },
+                                },
+                            ],
+                        },
+                    },
                 },
-            },
-            {
-                $facet: {
-                    summary: [
-                        {
-                            $group: {
-                                _id: null,
-                                totalOrders: { $sum: 1 },
-                                pendingOrders: {
-                                    $sum: { $cond: [{ $eq: ["$_statusLower", "pending"] }, 1, 0] },
-                                },
-                                confirmedOrders: {
-                                    $sum: { $cond: [{ $in: ["$_statusLower", ["confirmed", "confirm"]] }, 1, 0] },
-                                },
-                                shippedOrders: {
-                                    $sum: { $cond: [{ $eq: ["$_statusLower", "shipped"] }, 1, 0] },
-                                },
-                                deliveredOrders: {
-                                    $sum: { $cond: [{ $eq: ["$_statusLower", "delivered"] }, 1, 0] },
-                                },
-                                cancelledOrders: {
-                                    $sum: { $cond: [{ $eq: ["$_statusLower", "cancelled"] }, 1, 0] },
-                                },
-                                totalEarning: {
-                                    $sum: { $cond: [{ $eq: ["$_statusLower", "delivered"] }, "$_amt", 0] },
-                                },
-                                pendingEarning: {
-                                    $sum: {
-                                        $cond: [
-                                            { $in: ["$_statusLower", ["confirmed", "confirm", "shipped"]] },
-                                            "$_amt",
-                                            0,
-                                        ],
+                {
+                    $facet: {
+                        summary: [
+                            {
+                                $group: {
+                                    _id: null,
+                                    totalOrders: { $sum: 1 },
+                                    pendingOrders: {
+                                        $sum: { $cond: [{ $eq: ["$_statusLower", "pending"] }, 1, 0] },
+                                    },
+                                    confirmedOrders: {
+                                        $sum: { $cond: [{ $in: ["$_statusLower", ["confirmed", "confirm"]] }, 1, 0] },
+                                    },
+                                    shippedOrders: {
+                                        $sum: { $cond: [{ $eq: ["$_statusLower", "shipped"] }, 1, 0] },
+                                    },
+                                    deliveredOrders: {
+                                        $sum: { $cond: [{ $eq: ["$_statusLower", "delivered"] }, 1, 0] },
+                                    },
+                                    cancelledOrders: {
+                                        $sum: { $cond: [{ $eq: ["$_statusLower", "cancelled"] }, 1, 0] },
+                                    },
+                                    totalEarning: {
+                                        $sum: { $cond: [{ $eq: ["$_statusLower", "delivered"] }, "$_amt", 0] },
+                                    },
+                                    pendingEarning: {
+                                        $sum: {
+                                            $cond: [
+                                                { $in: ["$_statusLower", ["confirmed", "confirm", "shipped"]] },
+                                                "$_amt",
+                                                0,
+                                            ],
+                                        },
                                     },
                                 },
                             },
-                        },
-                    ],
-                    today: [
-                        { $match: { createdAt: { $gte: startOfToday } } },
-                        {
-                            $group: {
-                                _id: null,
-                                todayOrders: { $sum: 1 },
-                                todayEarning: { $sum: "$_amt" },
+                        ],
+                        today: [
+                            { $match: { createdAt: { $gte: startOfToday } } },
+                            {
+                                $group: {
+                                    _id: null,
+                                    todayOrders: { $sum: 1 },
+                                    todayEarning: { $sum: "$_amt" },
+                                },
                             },
-                        },
-                    ],
+                        ],
+                        last7Days: [
+                            { $match: { createdAt: { $gte: sevenDaysAgo } } },
+                            {
+                                $group: {
+                                    _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } },
+                                    TotalSales: { $sum: "$_amt" },
+                                    OrderCount: { $sum: 1 },
+                                    DeliveredCount: {
+                                        $sum: { $cond: [{ $eq: ["$_statusLower", "delivered"] }, 1, 0] },
+                                    },
+                                },
+                            },
+                            { $sort: { _id: 1 } },
+                        ],
+                        paymentSplit: [
+                            {
+                                $group: {
+                                    _id: "$_isCod",
+                                    count: { $sum: 1 },
+                                    revenue: { $sum: "$_amt" },
+                                },
+                            },
+                        ],
+                    },
                 },
-            },
+            ]),
+            OrderModel.find(orderQuery)
+                .sort({ createdAt: -1 })
+                .limit(8)
+                .populate("userId", "name email mobile")
+                .populate("delivery_address", "address_line1 city state pincode mobile addressType")
+                .lean(),
+            isMarketSeller
+                ? Promise.resolve([])
+                : ProductModel.find({ seller: sellerId, countInStock: { $lte: 5 } })
+                    .sort({ countInStock: 1, updatedAt: -1 })
+                    .limit(6)
+                    .select("_id name images countInStock price catName")
+                    .lean(),
         ]);
 
         const summary = aggResult?.[0]?.summary?.[0] || {};
         const today = aggResult?.[0]?.today?.[0] || {};
+        const totalOrders = Number(summary.totalOrders || 0);
+        const deliveredOrders = Number(summary.deliveredOrders || 0);
+        const totalEarning = Math.round(Number(summary.totalEarning || 0));
+        const paymentSplitRaw = buildPaymentSplit(aggResult?.[0]?.paymentSplit || []);
+        const last7Days = mergeDailySeries(dayBuckets, aggResult?.[0]?.last7Days || []);
 
         return response.status(200).json({
             error: false,
             success: true,
             totalProducts,
-            totalOrders: Number(summary.totalOrders || 0),
+            totalOrders,
             pendingOrders: Number(summary.pendingOrders || 0),
             confirmedOrders: Number(summary.confirmedOrders || 0),
             shippedOrders: Number(summary.shippedOrders || 0),
-            deliveredOrders: Number(summary.deliveredOrders || 0),
+            deliveredOrders,
             cancelledOrders: Number(summary.cancelledOrders || 0),
-            totalEarning: Math.round(Number(summary.totalEarning || 0)),
+            totalEarning,
             pendingEarning: Math.round(Number(summary.pendingEarning || 0)),
             todayOrders: Number(today.todayOrders || 0),
             todayEarning: Math.round(Number(today.todayEarning || 0)),
+            avgOrderValue: deliveredOrders > 0 ? Math.round(totalEarning / deliveredOrders) : 0,
+            deliveryRate: totalOrders > 0 ? Number(((deliveredOrders / totalOrders) * 100).toFixed(1)) : 0,
+            last7Days,
+            paymentSplit: {
+                codCount: paymentSplitRaw.codCount,
+                codRevenue: Math.round(paymentSplitRaw.codRevenue),
+                onlineCount: paymentSplitRaw.onlineCount,
+                onlineRevenue: Math.round(paymentSplitRaw.onlineRevenue),
+            },
+            recentOrders,
+            lowStockList,
+            marketMeta,
         });
 
     } catch (error) {
@@ -2564,34 +2788,128 @@ export const getRiderOrdersController = async (request, response) => {
 export const getRiderStatsController = async (request, response) => {
     try {
         const riderId = request.userId;
+        const riderObjId = mongoose.Types.ObjectId.isValid(String(riderId))
+            ? new mongoose.Types.ObjectId(String(riderId))
+            : null;
+        const riderMatchIds = riderObjId ? [riderObjId, String(riderId)] : [String(riderId)];
 
-        // Get rider profile data
-        const rider = await UserModel.findById(riderId).select('wallet riderProfile');
+        const now = new Date();
+        const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+        const sevenDaysAgo = getStartOfDaysAgo(7, now);
+        const dayBuckets = buildLastNDaysBuckets(7, now);
 
-        // Get order stats
-        const allOrders = await OrderModel.find({ "deliveryAssignment.riderId": riderId }).lean();
-        const today = new Date();
-        today.setHours(0, 0, 0, 0);
+        const rider = await UserModel.findById(riderId)
+            .select("wallet riderProfile")
+            .populate("riderProfile.marketId", "name city")
+            .lean();
 
-        const todayOrders = allOrders.filter(o => {
-            const deliveredAt = o.deliveryAssignment?.deliveredAt;
-            return deliveredAt && new Date(deliveredAt) >= today;
-        });
-
-        const pending = allOrders.filter(o =>
-            o.deliveryAssignment?.status === "assigned" ||
-            o.deliveryAssignment?.status === "confirmed"
-        ).length;
-
-        const stats = {
-            totalDelivered: rider?.riderProfile?.totalDelivered || 0,
-            totalEarnings: rider?.riderProfile?.totalEarnings || 0,
-            pending: pending,
-            today: todayOrders.length,
-            availableBalance: rider?.wallet?.availableBalance || 0
+        const marketId = rider?.riderProfile?.marketId?._id || rider?.riderProfile?.marketId || null;
+        const poolFilter = {
+            "deliveryAssignment.status": "broadcast",
+            ...(marketId ? { marketIds: marketId } : {}),
         };
 
-        return response.json({ success: true, error: false, stats });
+        const [aggResult, activeOrders, availablePoolCount] = await Promise.all([
+            OrderModel.aggregate([
+                { $match: { "deliveryAssignment.riderId": { $in: riderMatchIds } } },
+                {
+                    $addFields: {
+                        _assignStatus: { $toLower: { $ifNull: ["$deliveryAssignment.status", ""] } },
+                        _deliveredAt: "$deliveryAssignment.deliveredAt",
+                        _earning: { $ifNull: ["$deliveryAssignment.earningAmount", RIDER_DELIVERY_FEE] },
+                    },
+                },
+                {
+                    $facet: {
+                        pending: [
+                            { $match: { _assignStatus: { $in: ["assigned", "confirmed", "otp_sent"] } } },
+                            { $count: "count" },
+                        ],
+                        today: [
+                            {
+                                $match: {
+                                    _assignStatus: "delivered",
+                                    _deliveredAt: { $gte: startOfToday },
+                                },
+                            },
+                            {
+                                $group: {
+                                    _id: null,
+                                    count: { $sum: 1 },
+                                    earnings: { $sum: "$_earning" },
+                                },
+                            },
+                        ],
+                        totals: [
+                            { $match: { _assignStatus: "delivered" } },
+                            {
+                                $group: {
+                                    _id: null,
+                                    deliveredCount: { $sum: 1 },
+                                    totalEarnings: { $sum: "$_earning" },
+                                },
+                            },
+                        ],
+                        last7Days: [
+                            {
+                                $match: {
+                                    _assignStatus: "delivered",
+                                    _deliveredAt: { $gte: sevenDaysAgo },
+                                },
+                            },
+                            {
+                                $group: {
+                                    _id: { $dateToString: { format: "%Y-%m-%d", date: "$_deliveredAt" } },
+                                    Deliveries: { $sum: 1 },
+                                    Earnings: { $sum: "$_earning" },
+                                },
+                            },
+                            { $sort: { _id: 1 } },
+                        ],
+                    },
+                },
+            ]),
+            OrderModel.find({
+                "deliveryAssignment.riderId": { $in: riderMatchIds },
+                "deliveryAssignment.status": { $in: ["assigned", "confirmed", "otp_sent"] },
+            })
+                .sort({ updatedAt: -1 })
+                .limit(6)
+                .populate("userId", "name mobile")
+                .populate("delivery_address", "address_line1 city pincode mobile")
+                .lean(),
+            OrderModel.countDocuments(poolFilter),
+        ]);
+
+        const facet = aggResult?.[0] || {};
+        const pending = Number(facet.pending?.[0]?.count || 0);
+        const todayCount = Number(facet.today?.[0]?.count || 0);
+        const todayEarnings = Math.round(Number(facet.today?.[0]?.earnings || 0));
+        const aggTotals = facet.totals?.[0] || {};
+
+        const last7Days = mergeDailySeries(dayBuckets, facet.last7Days || [], (bucket, row) => ({
+            name: bucket.label,
+            date: bucket.key,
+            Deliveries: Number(row.Deliveries || 0),
+            Earnings: Math.round(Number(row.Earnings || 0)),
+        }));
+        const weeklyEarnings = last7Days.reduce((s, d) => s + d.Earnings, 0);
+
+        const stats = {
+            totalDelivered: Math.max(Number(rider?.riderProfile?.totalDelivered || 0), Number(aggTotals.deliveredCount || 0)),
+            totalEarnings: Math.max(Math.round(Number(rider?.riderProfile?.totalEarnings || 0)), Math.round(Number(aggTotals.totalEarnings || 0))),
+            pending,
+            today: todayCount,
+            todayEarnings,
+            weeklyEarnings,
+            availableBalance: Number(rider?.wallet?.availableBalance || 0),
+            availablePoolCount: Number(availablePoolCount || 0),
+            isAvailable: rider?.riderProfile?.isAvailable !== false,
+            marketName: rider?.riderProfile?.marketId?.name || "",
+            marketCity: rider?.riderProfile?.marketId?.city || "",
+        };
+
+        return response.json({ success: true, error: false, stats, last7Days, activeOrders });
     } catch (error) {
         return response.status(500).json({ success: false, error: true, message: error.message || error });
     }

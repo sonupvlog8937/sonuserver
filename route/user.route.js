@@ -7,7 +7,9 @@ import {
 } from '../controllers/quickCommerceSeller.controller.js';
 import upload from '../middlewares/multer.js';
 import auth from '../middlewares/auth.js';
+import optionalAuth from '../middlewares/optionalAuth.js';
 import authorizeRole from '../middlewares/authorizeRole.js';
+import { toggleReviewLike } from '../controllers/product.controller.js';
 
 // Seller role constants for authorization
 const ALL_SELLER_ROLES = ['SELLER', 'MARKET_SELLER', 'GROCERY_SELLER', 'RESTAURANT_SELLER', 'FASHION_SELLER', 'ELECTRONICS_SELLER', 'MEDICAL_SELLER', 'BEAUTY_SELLER', 'HOME_KITCHEN_SELLER', 'GIFTS_TOYS_SELLER', 'BOOKS_STATIONERY_SELLER', 'JEWELLERY_SELLER', 'HARDWARE_SELLER', 'AUTOMOBILE_SELLER'];
@@ -44,6 +46,7 @@ userRouter.put('/:id',auth,updateUserDetails);
 userRouter.post('/profile/change-password',auth,updateOwnPassword);
 userRouter.post('/forgot-password',forgotPasswordController)
 userRouter.post('/verify-forgot-password-otp',verifyForgotPasswordOtp)
+userRouter.post('/verify-otp',verifyForgotPasswordOtp)
 userRouter.post('/reset-password',resetpassword)
 userRouter.post('/forgot-password/change-password',changePasswordController)
 userRouter.post('/refresh-token',refreshToken)
@@ -52,7 +55,8 @@ userRouter.delete('/delete-account',auth,deleteMyAccount);
 userRouter.post('/create-seller',auth,authorizeRole('ADMIN'),createSellerByAdminController);
 userRouter.put('/admin/user-access',auth,authorizeRole('ADMIN'),updateUserAccessByAdminController);
 userRouter.post('/addReview',auth,addReview);
-userRouter.get('/getReviews',getReviews);
+userRouter.get('/getReviews',optionalAuth,getReviews);
+userRouter.post('/reviews/:id/like',auth,toggleReviewLike);
 userRouter.get('/getAllReviews',auth,authorizeRole('ADMIN',...ALL_SELLER_ROLES),getAllReviews);
 userRouter.get('/getAllUsers',auth,authorizeRole('ADMIN','VICE_ADMIN'),getAllUsers);
 userRouter.delete('/deleteMultiple',auth,authorizeRole('ADMIN'),deleteMultiple);

@@ -10,6 +10,16 @@ const userSchema = mongoose.Schema({
         required: [true, "Provide email"],
         unique: true
     },
+    username: {
+        type: String,
+        trim: true,
+        lowercase: true,
+        default: undefined
+    },
+    password_reset_verified_until: {
+        type: Date,
+        default: null
+    },
     password: {
         type: String,
         required: [true, "Provide password"]
@@ -214,6 +224,11 @@ const userSchema = mongoose.Schema({
     { timestamps: true }
 )
 
+
+userSchema.index(
+    { username: 1 },
+    { unique: true, partialFilterExpression: { username: { $type: "string", $gt: "" } } }
+);
 
 const UserModel = mongoose.model("User",userSchema);
 

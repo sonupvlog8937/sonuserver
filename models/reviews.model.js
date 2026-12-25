@@ -36,11 +36,21 @@ const reviewsSchema = new mongoose.Schema({
         default : '',
         index : true,
     },
+    likes : {
+        type : [String],
+        default : [],
+    },
+    likesCount : {
+        type : Number,
+        default : 0,
+        index : true,
+    },
 },{
     timestamps : true
 });
 
 reviewsSchema.index({ outletId: 1, targetType: 1, createdAt: -1 });
+reviewsSchema.index({ productId: 1, likesCount: -1, createdAt: -1 });
 reviewsSchema.index({ userId: 1, outletId: 1, targetType: 1 }, { unique: true, partialFilterExpression: { outletId: { $ne: '' } } });
 
 const ReviewModel = mongoose.model('reviews',reviewsSchema)

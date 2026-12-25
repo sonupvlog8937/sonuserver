@@ -53,8 +53,15 @@ export const mapGroceryProductToAdminProduct = (product) => ({
   images: normalizedImages(product),
   price: product.price,
   oldPrice: product.discountPrice || product.price,
+  discount:
+    product.discountPrice > 0 && product.discountPrice < product.price
+      ? Math.round(((product.price - product.discountPrice) / product.price) * 100)
+      : 0,
+  sale: Number(product.soldCount || 0),
+  rating: Number(product.rating || 0),
   countInStock: product.stock ?? 0,
   isFeatured: product.isFeatured || false,
+  createdAt: product.createdAt || null,
   categoryId: product.categoryId?._id || product.categoryId || null,
   subCategoryId: product.subCategoryId?._id || product.subCategoryId || null,
   catName: product.categoryId?.name || "",
@@ -74,9 +81,16 @@ export const mapRestaurantItemToAdminProduct = (item) => ({
   images: normalizedImages(item),
   price: item.price,
   oldPrice: item.discountPrice || item.price,
+  discount:
+    item.discountPrice > 0 && item.discountPrice < item.price
+      ? Math.round(((item.price - item.discountPrice) / item.price) * 100)
+      : 0,
+  sale: Number(item.soldCount || 0),
+  rating: Number(item.rating || 0),
   countInStock: item.isAvailable === false ? 0 : 999,
   isAvailable: item.isAvailable !== false,
   isFeatured: item.isFeatured || false,
+  createdAt: item.createdAt || null,
   categoryId: item.categoryId?._id || item.categoryId || null,
   subCategoryId: item.subCategoryId?._id || item.subCategoryId || null,
   catName: item.categoryId?.name || "",

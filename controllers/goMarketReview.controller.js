@@ -34,6 +34,7 @@ export const getGroceryShopReviews = async (req, res) => {
       sort: req.query.sort,
       rating: req.query.rating,
       search: req.query.search,
+      viewerUserId: req.userId,
     });
     ok(res, { data });
   } catch (error) {
@@ -53,6 +54,7 @@ export const getRestaurantReviews = async (req, res) => {
       sort: req.query.sort,
       rating: req.query.rating,
       search: req.query.search,
+      viewerUserId: req.userId,
     });
     ok(res, { data });
   } catch (error) {
@@ -117,6 +119,7 @@ export const getOutletReviewsByType = async (req, res) => {
       sort: req.query.sort,
       rating: req.query.rating,
       search: req.query.search,
+      viewerUserId: req.userId,
     });
     ok(res, { data });
   } catch (error) {

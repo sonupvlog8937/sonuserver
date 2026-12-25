@@ -4,6 +4,7 @@ import GroceryShop from "../models/groceryShop.model.js";
 import Restaurant from "../models/restaurant.model.js";
 import UserModel from "../models/user.model.js";
 import { isObjectId } from "./goMarket.service.js";
+import { formatReviewsWithLikes } from "../utils/reviewLikes.js";
 
 export const OUTLET_TARGET = {
   GROCERY: "grocery_shop",
@@ -180,6 +181,7 @@ export async function listOutletReviewsPaginated({
   sort = "NEWEST",
   rating,
   search,
+  viewerUserId = "",
 }) {
   const match = buildFilteredReviewMatch(outletId, targetType, { rating, search });
   const sortMap = {
@@ -187,6 +189,8 @@ export async function listOutletReviewsPaginated({
     OLDEST: { createdAt: 1 },
     HIGHEST: { rating: -1, createdAt: -1 },
     LOWEST: { rating: 1, createdAt: -1 },
+    HELPFUL: { likesCount: -1, createdAt: -1 },
+    MOST_HELPFUL: { likesCount: -1, createdAt: -1 },
   };
   const sortObj = sortMap[String(sort || "NEWEST").toUpperCase()] || sortMap.NEWEST;
   const safeLimit = Math.min(Math.max(parseInt(limit, 10) || 8, 1), 30);
@@ -203,7 +207,7 @@ export async function listOutletReviewsPaginated({
   ]);
 
   return {
-    reviews,
+    reviews: formatReviewsWithLikes(reviews, viewerUserId),
     total: stats.totalReviews,
     filteredTotal,
     page: safePage,

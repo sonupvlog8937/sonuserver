@@ -42,6 +42,7 @@ import {
   getGroceryShopReviews,
   getRestaurantReviews,
 } from "../controllers/goMarketReview.controller.js";
+import { toggleReviewLike } from "../controllers/product.controller.js";
 import { getSellerGroceryShop, getSellerOwnerIds, getSellerRestaurant } from "../utils/goMarketSellerCatalog.js";
 
 const router = express.Router();
@@ -74,6 +75,7 @@ router.get("/restaurants/:restaurantId/search-suggestions", optionalAuth, restau
 router.get("/restaurants/:restaurantId/search-defaults", optionalAuth, restaurantSearchDefaults);
 router.get("/restaurants/:restaurantId/reviews", optionalAuth, getRestaurantReviews);
 router.post("/restaurants/:restaurantId/reviews", auth, addRestaurantReview);
+router.post("/reviews/:id/like", auth, toggleReviewLike);
 router.get("/catalog/grocery-product/:id", optionalAuth, getGroceryProductStorefront);
 router.get("/catalog/restaurant-item/:id", optionalAuth, getRestaurantItemStorefront);
 crud("/markets", "markets", getMarketDetail);
