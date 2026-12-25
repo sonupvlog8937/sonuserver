@@ -189,26 +189,60 @@ const sendVerificationOtpEmail = async ({ email, name, otp, subject }) => {
     return sent;
 };
 
-const cookiesOption = { httpOnly: true, secure: true, sameSite: "None" };
+const SESSION_DURATION_MS = 365 * 24 * 60 * 60 * 1000;
+
+const normalizeToken = (value) => {
+    if (typeof value !== 'string') return '';
+    const trimmed = value.trim();
+    if (!trimmed || trimmed === 'null' || trimmed === 'undefined') return '';
+    return trimmed;
+};
+
+const getCookieOptions = (request) => {
+    const proto = String(request?.headers?.["x-forwarded-proto"] || "").toLowerCase();
+    const host = String(request?.headers?.host || "").toLowerCase();
+    const isLocalHttp =
+        !request?.secure &&
+        proto !== "https" &&
+        (host.startsWith("localhost") || host.startsWith("127.0.0.1"));
+    const isHttps = !isLocalHttp;
+    return {
+        httpOnly: true,
+        secure: isHttps,
+        sameSite: isHttps ? "None" : "Lax",
+        maxAge: SESSION_DURATION_MS,
+        path: "/",
+    };
+};
+
+const getClearCookieOptions = (request) => {
+    const { maxAge, ...opts } = getCookieOptions(request);
+    return opts;
+};
 
 const sendLoginResponse = async (response, userId) => {
     const accesstoken = await generatedAccessToken(userId);
     const refreshToken = await generatedRefreshToken(userId);
+    const expiresAt = Date.now() + SESSION_DURATION_MS;
 
     const user = await UserModel.findByIdAndUpdate(
         userId,
         { last_login_date: new Date() },
         { new: true }
-    ).select("_id name email role storeProfile avatar status verify_email").lean();
+    )
+        .select("_id name email mobile role storeProfile avatar status verify_email signUpWithGoogle address_details preferredMarketId goMarketLocation createdAt")
+        .populate("address_details")
+        .lean();
 
-    response.cookie('accessToken', accesstoken, cookiesOption);
-    response.cookie('refreshToken', refreshToken, cookiesOption);
+    const cookieOpts = getCookieOptions(response?.req);
+    response.cookie('accessToken', accesstoken, cookieOpts);
+    response.cookie('refreshToken', refreshToken, cookieOpts);
 
     return response.json({
         message: "Login successfully",
         error: false,
         success: true,
-        data: { accesstoken, refreshToken, role: user?.role, user }
+        data: { accesstoken, accessToken: accesstoken, refreshToken, expiresAt, role: user?.role, user }
     });
 };
 
@@ -318,18 +352,34 @@ export async function verifyEmailController(request, response) {
             user.verify_email = true;
             user.otp          = null;
             user.otpExpires   = null;
+            user.last_login_date = new Date();
             await user.save();
 
-            
+            const accesstoken = await generatedAccessToken(user._id);
+            const refreshToken = await generatedRefreshToken(user._id);
+            const expiresAt = Date.now() + SESSION_DURATION_MS;
+
+            const safeUser = await UserModel.findById(user._id)
+                .select("_id name email mobile role storeProfile avatar status verify_email signUpWithGoogle address_details preferredMarketId goMarketLocation createdAt")
+                .populate("address_details")
+                .lean();
+
+            const cookieOpts = getCookieOptions(request);
+            response.cookie('accessToken', accesstoken, cookieOpts);
+            response.cookie('refreshToken', refreshToken, cookieOpts);
 
             return response.status(200).json({
                 error: false,
                 success: true,
-                memessage: "Email verified successfully! Please login to continue.",
+                message: "Email verified successfully!",
                 data: {
-                    role: user.role,
+                    accesstoken,
+                    accessToken: accesstoken,
+                    refreshToken,
+                    expiresAt,
+                    role: safeUser?.role || user.role,
                     redirectTo: "/login",
-                    user: {
+                    user: safeUser || {
                         _id: user._id,
                         name: user.name,
                         email: user.email,
@@ -1234,11 +1284,26 @@ export async function updateUserAccessByAdminController(request, response) {
 export async function logoutController(request, response) {
     try {
         const userid = request.userId;
+        const clearOpts = getClearCookieOptions(request);
 
-        response.clearCookie("accessToken", cookiesOption);
-        response.clearCookie("refreshToken", cookiesOption);
+        response.clearCookie("accessToken", clearOpts);
+        response.clearCookie("refreshToken", clearOpts);
 
-        await UserModel.findByIdAndUpdate(userid, { refresh_token: "" });
+        const incomingRefreshToken =
+            normalizeToken(request.cookies?.refreshToken) ||
+            normalizeToken(request.body?.refreshToken) ||
+            normalizeToken(request.query?.refreshToken);
+
+        if (incomingRefreshToken) {
+            const currentUser = await UserModel.findById(userid).select("refresh_token").lean();
+            const update = { $pull: { refresh_tokens: incomingRefreshToken } };
+            if (currentUser?.refresh_token === incomingRefreshToken) {
+                update.$set = { refresh_token: "" };
+            }
+            await UserModel.findByIdAndUpdate(userid, update);
+        } else {
+            await UserModel.findByIdAndUpdate(userid, { refresh_token: "", refresh_tokens: [] });
+        }
 
         return response.json({
             message: "Logout successfully",
@@ -1456,9 +1521,18 @@ export async function changePasswordController(request, response) {
 // ─── Refresh Token ────────────────────────────────────────────────────────────
 export async function refreshToken(request, response) {
     try {
-        const refreshToken = request.cookies.refreshToken || request?.headers?.authorization?.split(" ")[1];
+        const authHeader = request?.headers?.authorization;
+        const bearerToken =
+            typeof authHeader === 'string' && authHeader.toLowerCase().startsWith('bearer ')
+                ? normalizeToken(authHeader.slice(7))
+                : '';
 
-        if (!refreshToken) {
+        const incomingRefreshToken =
+            normalizeToken(request.body?.refreshToken) ||
+            normalizeToken(request.cookies?.refreshToken) ||
+            bearerToken;
+
+        if (!incomingRefreshToken) {
             return response.status(401).json({
                 message: "Invalid token",
                 error: true, success: false
@@ -1467,7 +1541,7 @@ export async function refreshToken(request, response) {
 
         let verifyToken;
         try {
-            verifyToken = jwt.verify(refreshToken, process.env.SECRET_KEY_REFRESH_TOKEN);
+            verifyToken = jwt.verify(incomingRefreshToken, process.env.SECRET_KEY_REFRESH_TOKEN);
         } catch {
             return response.status(401).json({
                 message: "Token is expired",
@@ -1476,8 +1550,13 @@ export async function refreshToken(request, response) {
         }
 
         const userId = verifyToken?.id;
-        const user = await UserModel.findById(userId).select('refresh_token status').lean();
-        if (!user || user.status !== 'Active' || user.refresh_token !== refreshToken) {
+        const user = await UserModel.findById(userId).select('refresh_token refresh_tokens status').lean();
+        const isValidStoredToken =
+            Boolean(user) &&
+            (user.refresh_token === incomingRefreshToken ||
+                (Array.isArray(user.refresh_tokens) && user.refresh_tokens.includes(incomingRefreshToken)));
+
+        if (!user || user.status !== 'Active' || !isValidStoredToken) {
             return response.status(401).json({
                 message: "Refresh token is no longer valid",
                 error: true, success: false
@@ -1485,16 +1564,22 @@ export async function refreshToken(request, response) {
         }
 
         const newAccessToken = await generatedAccessToken(userId);
-        const newRefreshToken = await generatedRefreshToken(userId);
+        const newRefreshToken = await generatedRefreshToken(userId, incomingRefreshToken);
+        const expiresAt = Date.now() + SESSION_DURATION_MS;
 
-        const cookiesOption = { httpOnly: true, secure: true, sameSite: "None" };
-        response.cookie('accessToken', newAccessToken, cookiesOption);
-        response.cookie('refreshToken', newRefreshToken, cookiesOption);
+        const cookieOpts = getCookieOptions(request);
+        response.cookie('accessToken', newAccessToken, cookieOpts);
+        response.cookie('refreshToken', newRefreshToken, cookieOpts);
 
         return response.json({
             message: "New Access token generated",
             error: false, success: true,
-            data: { accessToken: newAccessToken, refreshToken: newRefreshToken }
+            data: {
+                accessToken: newAccessToken,
+                accesstoken: newAccessToken,
+                refreshToken: newRefreshToken,
+                expiresAt,
+            }
         });
 
     } catch (error) {
@@ -1510,7 +1595,7 @@ export async function refreshToken(request, response) {
 export async function userDetails(request, response) {
     try {
         const userId = request.userId;
-        const user   = await UserModel.findById(userId).select('-password -refresh_token').populate('address_details').populate('sellerMarketId', 'name city state');
+        const user   = await UserModel.findById(userId).select('-password -refresh_token -refresh_tokens').populate('address_details').populate('sellerMarketId', 'name city state');
 
         return response.json({
             message: 'user details',
@@ -2363,9 +2448,9 @@ export async function deleteMyAccount(request, response) {
         await deleteUserAssociatedData(user._id);
         await UserModel.findByIdAndDelete(user._id);
 
-    const cookiesOption = { httpOnly: true, secure: true, sameSite: "None" };
-        response.clearCookie('accessToken', cookiesOption);
-        response.clearCookie('refreshToken', cookiesOption);
+        const clearOpts = getClearCookieOptions(request);
+        response.clearCookie('accessToken', clearOpts);
+        response.clearCookie('refreshToken', clearOpts);
 
         return response.status(200).json({
             message: 'Your account has been deleted successfully',

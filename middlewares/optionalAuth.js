@@ -1,9 +1,29 @@
 import jwt from 'jsonwebtoken';
 import UserModel from '../models/user.model.js';
 
+const normalizeToken = (value) => {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === 'null' || trimmed === 'undefined') return '';
+  return trimmed;
+};
+
+const extractAccessToken = (request) => {
+  const authHeader = request?.headers?.authorization;
+  if (typeof authHeader === 'string' && authHeader.toLowerCase().startsWith('bearer ')) {
+    const bearerToken = normalizeToken(authHeader.slice(7));
+    if (bearerToken) return bearerToken;
+  }
+
+  const cookieToken = normalizeToken(request?.cookies?.accessToken);
+  if (cookieToken) return cookieToken;
+
+  return '';
+};
+
 const optionalAuth = async (request, response, next) => {
   try {
-    const token = request.cookies?.accessToken || request?.headers?.authorization?.split(' ')[1];
+    const token = extractAccessToken(request);
     if (!token) return next();
 
     const decode = jwt.verify(token, process.env.SECRET_KEY_ACCESS_TOKEN);
