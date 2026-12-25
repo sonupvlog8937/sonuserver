@@ -2,8 +2,31 @@ import { sanitizeSearchQuery } from "../utils/searchEngine.js";
 
 const VALID_PLATFORMS = ["website", "android", "ios", "unknown"];
 const VALID_SCOPES = ["all", "products", "grocery", "restaurant"];
-const VALID_SORT = ["relevance", "priceAsc", "priceDesc", "rating", "popular", "latest"];
+const VALID_SORT = [
+  "relevance",
+  "popular",
+  "bestseller",
+  "priceAsc",
+  "priceDesc",
+  "rating",
+  "latest",
+  "nameAsc",
+  "nameDesc",
+];
 const VALID_PERIODS = ["all", "today", "week", "month"];
+
+const parseCsvList = (val, max = 30) =>
+  String(val || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .slice(0, max);
+
+const parseOptionalNumber = (val) => {
+  if (val === undefined || val === null || val === "") return null;
+  const num = Number(val);
+  return Number.isFinite(num) ? num : null;
+};
 
 /**
  * Validate GET /api/search query params.
@@ -19,14 +42,32 @@ export const validateSearchQuery = (req, res, next) => {
     : undefined;
 
   const filters = {};
-  if (req.query.brands) {
-    filters.brands = String(req.query.brands).split(",").map((b) => b.trim()).filter(Boolean).slice(0, 20);
-  }
-  if (req.query.minPrice != null) filters.minPrice = Number(req.query.minPrice);
-  if (req.query.maxPrice != null) filters.maxPrice = Number(req.query.maxPrice);
-  if (req.query.minDiscount != null) filters.minDiscount = Number(req.query.minDiscount);
-  if (req.query.minRating != null) filters.minRating = Number(req.query.minRating);
+  if (req.query.brands) filters.brands = parseCsvList(req.query.brands, 30);
+  if (req.query.catId) filters.catId = parseCsvList(req.query.catId, 20);
+  if (req.query.subCatId) filters.subCatId = parseCsvList(req.query.subCatId, 20);
+  if (req.query.thirdsubCatId) filters.thirdsubCatId = parseCsvList(req.query.thirdsubCatId, 20);
+  if (req.query.sizes) filters.sizes = parseCsvList(req.query.sizes, 30);
+  if (req.query.productTypes) filters.productTypes = parseCsvList(req.query.productTypes, 30);
+  if (req.query.colors) filters.colors = parseCsvList(req.query.colors, 30);
+  if (req.query.weights) filters.weights = parseCsvList(req.query.weights, 30);
+  if (req.query.ramOptions) filters.ramOptions = parseCsvList(req.query.ramOptions, 20);
+  if (req.query.priceRanges) filters.priceRanges = parseCsvList(req.query.priceRanges, 20);
+
+  const minPrice = parseOptionalNumber(req.query.minPrice);
+  const maxPrice = parseOptionalNumber(req.query.maxPrice);
+  const minDiscount = parseOptionalNumber(req.query.minDiscount);
+  const minRating = parseOptionalNumber(req.query.minRating);
+
+  if (minPrice !== null) filters.minPrice = minPrice;
+  if (maxPrice !== null) filters.maxPrice = maxPrice;
+  if (minDiscount !== null) filters.minDiscount = minDiscount;
+  if (minRating !== null) filters.minRating = minRating;
+
   if (req.query.inStock === "true") filters.inStock = true;
+  if (req.query.stockStatus === "inStock" || req.query.stockStatus === "outOfStock") {
+    filters.stockStatus = req.query.stockStatus;
+  }
+  if (req.query.saleOnly === "true" || req.query.saleOnly === "1") filters.saleOnly = true;
   if (req.query.shopId) filters.shopId = String(req.query.shopId);
 
   req.searchParams = { q, page, limit, scope, sortBy, platform, filters };

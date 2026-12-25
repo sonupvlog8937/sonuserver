@@ -14,12 +14,21 @@ import sendEmailFun from "../config/sendEmail.js";
 import { getRazorpayCredentials } from "./payment.controller.js";
 import { calculateGoMarketFees, isGoMarketOrder } from "../utils/goMarketPricing.js";
 import AppSettings from "../models/appSettings.model.js";
+import CategoryModel from "../models/category.modal.js";
+import ReviewModel from "../models/reviews.model.js";
+import CouponModel from "../models/coupon.model.js";
 import { haversineKm, resolveCoordPair, formatDistanceKm } from "../utils/geoCoords.js";
 import { sendFast2SMS } from "./user.controller.js";
 import { normalizeOrderStatus } from "../utils/orderStatus.js";
 
 const SELLER_COMMISSION_RATE_PERCENT = 20;
 const SELLER_COMMISSION_RATE = SELLER_COMMISSION_RATE_PERCENT / 100;
+
+const ADMIN_DASHBOARD_CACHE_TTL_MS = 20 * 1000;
+let adminDashboardCache = { data: null, expiresAt: 0 };
+const invalidateAdminDashboardCache = () => {
+    adminDashboardCache = { data: null, expiresAt: 0 };
+};
 
 const isRazorpaySignaturePayload = (body = {}) =>
     Boolean(body.razorpay_order_id || body.razorpay_signature);
@@ -502,7 +511,7 @@ export const createOrderController = async (request, response) => {
         await updateGoMarketSales(productsWithSeller);
 
         void queueOrderConfirmationEmail(request.body.userId, order);
-
+        invalidateAdminDashboardCache();
 
         return response.status(200).json({
             error: false,
@@ -717,11 +726,7 @@ export async function getOrderByIdController(request, response) {
         } else if (role === "DELIVERY_RIDER") {
             accessFilter["deliveryAssignment.riderId"] = request.userId;
         } else if (!isAdmin) {
-            return response.status(403).json({
-                message: "Forbidden",
-                error: true,
-                success: false,
-            });
+            accessFilter.userId = request.userId;
         }
 
         const order = await OrderModel.findOne(accessFilter)
@@ -745,6 +750,8 @@ export async function getOrderByIdController(request, response) {
             );
         }
 
+        order.order_status = normalizeOrderStatus(order.order_status);
+
         return response.json({
             message: "Order details",
             data: order,
@@ -762,30 +769,91 @@ export async function getOrderByIdController(request, response) {
 
 export async function getUserOrderDetailsController(request, response) {
     try {
-        const userId = request.userId // order id
+        const userId = request.userId;
 
-        const { page, limit } = request.query;
+        const { page, limit, status, search, sort } = request.query;
+
+        // Compute user-wide normalized status counts
+        const allStatuses = await OrderModel.find({ userId }).select("order_status").lean();
+        const statusCounts = { all: allStatuses.length };
+        for (const row of allStatuses) {
+            const norm = normalizeOrderStatus(row?.order_status);
+            statusCounts[norm] = (statusCounts[norm] || 0) + 1;
+        }
+        const totalAll = allStatuses.length;
+
+        // Build filtered query
+        const query = { userId };
+        const rawStatus = String(status || "").trim().toLowerCase();
+        if (rawStatus && rawStatus !== "all") {
+            const normStatus = normalizeOrderStatus(rawStatus);
+            const aliasMap = {
+                confirmed: ["confirmed", "confirm"],
+                cancelled: ["cancelled", "canceled"],
+                processing: ["processing", "assigned", "assigned to rider", "assigned_to_rider"],
+            };
+            const aliases = aliasMap[normStatus] || [normStatus];
+            query.order_status = {
+                $in: aliases.map(
+                    (s) => new RegExp("^" + s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$", "i")
+                ),
+            };
+        }
+
+        const rawSearch = String(search || "").trim();
+        if (rawSearch) {
+            const safeSearch = rawSearch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const idPart = rawSearch.replace(/^zd-/i, "");
+            const safeIdSearch = idPart.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const orConds = [
+                { "products.productTitle": { $regex: safeSearch, $options: "i" } },
+            ];
+            if (safeIdSearch) {
+                orConds.push({
+                    $expr: {
+                        $regexMatch: {
+                            input: { $toString: "$_id" },
+                            regex: safeIdSearch,
+                            options: "i",
+                        },
+                    },
+                });
+            }
+            query.$or = orConds;
+        }
+
+        const sortKey = String(sort || "newest").trim();
+        let sortObj = { createdAt: -1 };
+        if (sortKey === "oldest") sortObj = { createdAt: 1 };
+        else if (sortKey === "highestPrice") sortObj = { totalAmt: -1, createdAt: -1 };
+        else if (sortKey === "lowestPrice") sortObj = { totalAmt: 1, createdAt: -1 };
+
+        const pageNum = Math.max(1, parseInt(page) || 1);
+        const limitNum = Math.min(50, Math.max(1, parseInt(limit) || 10));
 
         let orderlist;
+        let total;
         if (page && limit) {
-            // Paginated query
-            orderlist = await OrderModel.find({ userId: userId })
-                .sort({ createdAt: -1 })
-                .populate('delivery_address')
-                .populate({ path: 'userId', select: 'name email phone goMarketLocation' })
-                .populate('deliveryAssignment.riderId')
-                .skip((page - 1) * limit)
-                .limit(parseInt(limit));
+            const [rows, count] = await Promise.all([
+                OrderModel.find(query)
+                    .sort(sortObj)
+                    .populate('delivery_address')
+                    .populate({ path: 'userId', select: 'name email phone goMarketLocation' })
+                    .populate('deliveryAssignment.riderId')
+                    .skip((pageNum - 1) * limitNum)
+                    .limit(limitNum),
+                OrderModel.countDocuments(query),
+            ]);
+            orderlist = rows;
+            total = count;
         } else {
-            // Fetch all orders (no pagination)
-            orderlist = await OrderModel.find({ userId: userId })
-                .sort({ createdAt: -1 })
+            orderlist = await OrderModel.find(query)
+                .sort(sortObj)
                 .populate('delivery_address')
                 .populate({ path: 'userId', select: 'name email phone goMarketLocation' })
                 .populate('deliveryAssignment.riderId');
+            total = orderlist?.length || 0;
         }
-
-        const total = page && limit ? await OrderModel.countDocuments({ userId: userId }) : (orderlist?.length || 0);
 
         const normalizedOrders = (orderlist || []).map((order) => {
             const plainOrder = order?.toObject ? order.toObject() : order;
@@ -800,10 +868,13 @@ export async function getUserOrderDetailsController(request, response) {
             data: normalizedOrders,
             error: false,
             success: true,
-            total: total,
-            page: parseInt(page) || 1,
-            totalPages: page && limit ? Math.ceil(total / limit) : 1
-        })
+            total,
+            totalCount: total,
+            totalAll,
+            statusCounts,
+            page: page && limit ? pageNum : 1,
+            totalPages: page && limit ? Math.max(1, Math.ceil(total / limitNum)) : 1,
+        });
     } catch (error) {
         return response.status(500).json({
             message: error.message || error,
@@ -1016,6 +1087,8 @@ export const updateOrderStatusController = async (request, response) => {
             await applySellerCommission(updateOrder);
         }
 
+        invalidateAdminDashboardCache();
+
         return response.json({
             message: "Update order status",
             success: true,
@@ -1072,6 +1145,7 @@ export const requestOrderReturnController = async (request, response) => {
         };
 
         await order.save();
+        invalidateAdminDashboardCache();
 
         return response.status(200).json({
             message: "Return requested successfully",
@@ -1142,6 +1216,7 @@ export const updateReturnRefundStatusController = async (request, response) => {
         }
 
         await order.save();
+        invalidateAdminDashboardCache();
 
         return response.status(200).json({
             message: "Return/refund status updated",
@@ -1582,18 +1657,493 @@ export async function deleteOrder(request, response) {
     const deletedOrder = await OrderModel.findByIdAndDelete(request.params.id);
 
     if (!deletedOrder) {
-        response.status(404).json({
+        return response.status(404).json({
             message: "Order not deleted!",
             success: false,
             error: true
         });
     }
 
+    invalidateAdminDashboardCache();
+
     return response.status(200).json({
         success: true,
         error: false,
         message: "Order Deleted!",
     });
+}
+
+// ─── Admin & Vice Admin Fast Dashboard Summary (Single Round-Trip) ────────────
+const DASHBOARD_MONTH_LABELS = [
+    "JAN", "FEB", "MAR", "APR", "MAY", "JUNE",
+    "JULY", "AUG", "SEP", "OCT", "NOV", "DEC",
+];
+
+export async function getAdminDashboardSummaryController(request, response) {
+    try {
+        const forceRefresh =
+            request.query.force === "true" || request.query.refresh === "true";
+
+        if (
+            !forceRefresh &&
+            adminDashboardCache.data &&
+            Date.now() < adminDashboardCache.expiresAt
+        ) {
+            return response.status(200).json({
+                error: false,
+                success: true,
+                cached: true,
+                ...adminDashboardCache.data,
+            });
+        }
+
+        const now = new Date();
+        const currentYear = now.getFullYear();
+        const startOfToday = new Date(currentYear, now.getMonth(), now.getDate());
+        const startOfMonth = new Date(currentYear, now.getMonth(), 1);
+        const startOfYear = new Date(currentYear, 0, 1);
+        const startOfNextYear = new Date(currentYear + 1, 0, 1);
+
+        const [
+            orderAggArr,
+            recentOrders,
+            productAggArr,
+            userAggArr,
+            reviewAggArr,
+            totalCategories,
+            activeCoupons,
+        ] = await Promise.all([
+            OrderModel.aggregate([
+                {
+                    $addFields: {
+                        _statusLower: {
+                            $toLower: { $ifNull: ["$order_status", "pending"] },
+                        },
+                        _amt: { $ifNull: ["$totalAmt", 0] },
+                        _isCod: {
+                            $or: [
+                                { $eq: [{ $ifNull: ["$paymentId", ""] }, ""] },
+                                {
+                                    $regexMatch: {
+                                        input: { $ifNull: ["$payment_status", ""] },
+                                        regex: /cash|cod/i,
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                },
+                {
+                    $facet: {
+                        summary: [
+                            {
+                                $group: {
+                                    _id: null,
+                                    totalOrders: { $sum: 1 },
+                                    totalRevenue: { $sum: "$_amt" },
+                                    deliveredRevenue: {
+                                        $sum: {
+                                            $cond: [
+                                                { $eq: ["$_statusLower", "delivered"] },
+                                                "$_amt",
+                                                0,
+                                            ],
+                                        },
+                                    },
+                                    pendingOrders: {
+                                        $sum: {
+                                            $cond: [{ $eq: ["$_statusLower", "pending"] }, 1, 0],
+                                        },
+                                    },
+                                    confirmedOrders: {
+                                        $sum: {
+                                            $cond: [
+                                                { $in: ["$_statusLower", ["confirmed", "confirm"]] },
+                                                1,
+                                                0,
+                                            ],
+                                        },
+                                    },
+                                    shippedOrders: {
+                                        $sum: {
+                                            $cond: [{ $eq: ["$_statusLower", "shipped"] }, 1, 0],
+                                        },
+                                    },
+                                    deliveredOrders: {
+                                        $sum: {
+                                            $cond: [{ $eq: ["$_statusLower", "delivered"] }, 1, 0],
+                                        },
+                                    },
+                                    cancelledOrders: {
+                                        $sum: {
+                                            $cond: [{ $eq: ["$_statusLower", "cancelled"] }, 1, 0],
+                                        },
+                                    },
+                                    returnedOrders: {
+                                        $sum: {
+                                            $cond: [
+                                                {
+                                                    $in: [
+                                                        "$_statusLower",
+                                                        ["returned", "return_requested", "refunded"],
+                                                    ],
+                                                },
+                                                1,
+                                                0,
+                                            ],
+                                        },
+                                    },
+                                },
+                            },
+                        ],
+                        today: [
+                            { $match: { createdAt: { $gte: startOfToday } } },
+                            {
+                                $group: {
+                                    _id: null,
+                                    todayOrders: { $sum: 1 },
+                                    todayRevenue: { $sum: "$_amt" },
+                                },
+                            },
+                        ],
+                        monthly: [
+                            {
+                                $match: {
+                                    createdAt: { $gte: startOfYear, $lt: startOfNextYear },
+                                },
+                            },
+                            {
+                                $group: {
+                                    _id: { $month: "$createdAt" },
+                                    TotalSales: { $sum: "$_amt" },
+                                    OrderCount: { $sum: 1 },
+                                },
+                            },
+                            { $sort: { _id: 1 } },
+                        ],
+                        paymentSplit: [
+                            {
+                                $group: {
+                                    _id: "$_isCod",
+                                    count: { $sum: 1 },
+                                    revenue: { $sum: "$_amt" },
+                                },
+                            },
+                        ],
+                    },
+                },
+            ]),
+
+            OrderModel.find()
+                .sort({ createdAt: -1 })
+                .limit(10)
+                .populate(
+                    "delivery_address",
+                    "address_line1 city state pincode mobile addressType landmark"
+                )
+                .populate("userId", "name email mobile avatar")
+                .lean(),
+
+            ProductModel.aggregate([
+                {
+                    $facet: {
+                        counts: [
+                            {
+                                $group: {
+                                    _id: null,
+                                    totalProducts: { $sum: 1 },
+                                    lowStockProducts: {
+                                        $sum: {
+                                            $cond: [
+                                                {
+                                                    $and: [
+                                                        { $gt: [{ $ifNull: ["$countInStock", 0] }, 0] },
+                                                        { $lte: [{ $ifNull: ["$countInStock", 0] }, 5] },
+                                                    ],
+                                                },
+                                                1,
+                                                0,
+                                            ],
+                                        },
+                                    },
+                                    outOfStockProducts: {
+                                        $sum: {
+                                            $cond: [
+                                                { $lte: [{ $ifNull: ["$countInStock", 0] }, 0] },
+                                                1,
+                                                0,
+                                            ],
+                                        },
+                                    },
+                                    featuredProducts: {
+                                        $sum: {
+                                            $cond: [{ $eq: ["$isFeatured", true] }, 1, 0],
+                                        },
+                                    },
+                                },
+                            },
+                        ],
+                        lowStockList: [
+                            { $match: { countInStock: { $lte: 5 } } },
+                            { $sort: { countInStock: 1, updatedAt: -1 } },
+                            { $limit: 6 },
+                            {
+                                $project: {
+                                    _id: 1,
+                                    name: 1,
+                                    images: { $slice: [{ $ifNull: ["$images", []] }, 1] },
+                                    countInStock: 1,
+                                    price: 1,
+                                    catName: 1,
+                                },
+                            },
+                        ],
+                    },
+                },
+            ]),
+
+            UserModel.aggregate([
+                {
+                    $facet: {
+                        counts: [
+                            {
+                                $group: {
+                                    _id: null,
+                                    totalUsers: { $sum: 1 },
+                                    totalSellers: {
+                                        $sum: {
+                                            $cond: [
+                                                {
+                                                    $not: [
+                                                        {
+                                                            $in: [
+                                                                "$role",
+                                                                ["USER", "ADMIN", "VICE_ADMIN", "DELIVERY_RIDER"],
+                                                            ],
+                                                        },
+                                                    ],
+                                                },
+                                                1,
+                                                0,
+                                            ],
+                                        },
+                                    },
+                                    pendingSellers: {
+                                        $sum: {
+                                            $cond: [{ $eq: ["$status", "Pending"] }, 1, 0],
+                                        },
+                                    },
+                                    totalRiders: {
+                                        $sum: {
+                                            $cond: [{ $eq: ["$role", "DELIVERY_RIDER"] }, 1, 0],
+                                        },
+                                    },
+                                    newUsersThisMonth: {
+                                        $sum: {
+                                            $cond: [{ $gte: ["$createdAt", startOfMonth] }, 1, 0],
+                                        },
+                                    },
+                                },
+                            },
+                        ],
+                        monthlyUsers: [
+                            {
+                                $match: {
+                                    createdAt: { $gte: startOfYear, $lt: startOfNextYear },
+                                },
+                            },
+                            {
+                                $group: {
+                                    _id: { $month: "$createdAt" },
+                                    TotalUsers: { $sum: 1 },
+                                },
+                            },
+                            { $sort: { _id: 1 } },
+                        ],
+                    },
+                },
+            ]),
+
+            ReviewModel.aggregate([
+                {
+                    $facet: {
+                        stats: [
+                            {
+                                $addFields: {
+                                    _rNum: {
+                                        $convert: {
+                                            input: "$rating",
+                                            to: "double",
+                                            onError: 0,
+                                            onNull: 0,
+                                        },
+                                    },
+                                },
+                            },
+                            {
+                                $addFields: {
+                                    _rRound: { $round: ["$_rNum", 0] },
+                                },
+                            },
+                            {
+                                $group: {
+                                    _id: null,
+                                    total: { $sum: 1 },
+                                    ratingSum: { $sum: "$_rNum" },
+                                    r5: { $sum: { $cond: [{ $eq: ["$_rRound", 5] }, 1, 0] } },
+                                    r4: { $sum: { $cond: [{ $eq: ["$_rRound", 4] }, 1, 0] } },
+                                    r3: { $sum: { $cond: [{ $eq: ["$_rRound", 3] }, 1, 0] } },
+                                    r2: { $sum: { $cond: [{ $eq: ["$_rRound", 2] }, 1, 0] } },
+                                    r1: { $sum: { $cond: [{ $eq: ["$_rRound", 1] }, 1, 0] } },
+                                },
+                            },
+                        ],
+                        recent: [
+                            { $sort: { createdAt: -1 } },
+                            { $limit: 5 },
+                            {
+                                $project: {
+                                    _id: 1,
+                                    userName: 1,
+                                    review: 1,
+                                    rating: 1,
+                                    image: 1,
+                                    createdAt: 1,
+                                    productId: 1,
+                                },
+                            },
+                        ],
+                    },
+                },
+            ]),
+
+            CategoryModel.countDocuments(),
+            CouponModel.countDocuments({ isActive: true }),
+        ]);
+
+        const orderSummary = orderAggArr?.[0]?.summary?.[0] || {};
+        const orderToday = orderAggArr?.[0]?.today?.[0] || {};
+        const monthlySalesMap = new Map(
+            (orderAggArr?.[0]?.monthly || []).map((m) => [m._id, m])
+        );
+        const paymentSplitArr = orderAggArr?.[0]?.paymentSplit || [];
+        let codCount = 0;
+        let codRevenue = 0;
+        let onlineCount = 0;
+        let onlineRevenue = 0;
+        for (const row of paymentSplitArr) {
+            if (row?._id === true) {
+                codCount = Number(row.count || 0);
+                codRevenue = Number(row.revenue || 0);
+            } else {
+                onlineCount = Number(row.count || 0);
+                onlineRevenue = Number(row.revenue || 0);
+            }
+        }
+
+        const prodCounts = productAggArr?.[0]?.counts?.[0] || {};
+        const lowStockList = productAggArr?.[0]?.lowStockList || [];
+
+        const userCounts = userAggArr?.[0]?.counts?.[0] || {};
+        const monthlyUsersMap = new Map(
+            (userAggArr?.[0]?.monthlyUsers || []).map((m) => [m._id, m.TotalUsers])
+        );
+
+        const revStats = reviewAggArr?.[0]?.stats?.[0] || {};
+        const revTotal = Number(revStats.total || 0);
+        const revAvg =
+            revTotal > 0 ? Number((Number(revStats.ratingSum || 0) / revTotal).toFixed(1)) : 0;
+
+        const monthlySeries = DASHBOARD_MONTH_LABELS.map((name, idx) => {
+            const monthNum = idx + 1;
+            const saleRow = monthlySalesMap.get(monthNum);
+            return {
+                name,
+                TotalSales: Math.round(Number(saleRow?.TotalSales || 0)),
+                OrderCount: Number(saleRow?.OrderCount || 0),
+                TotalUsers: Number(monthlyUsersMap.get(monthNum) || 0),
+            };
+        });
+
+        const totalOrders = Number(orderSummary.totalOrders || 0);
+        const totalRevenue = Math.round(Number(orderSummary.totalRevenue || 0));
+        const deliveredOrders = Number(orderSummary.deliveredOrders || 0);
+        const avgOrderValue =
+            totalOrders > 0 ? Math.round(totalRevenue / totalOrders) : 0;
+        const deliveryRate =
+            totalOrders > 0 ? Number(((deliveredOrders / totalOrders) * 100).toFixed(1)) : 0;
+
+        const payload = {
+            kpis: {
+                totalProducts: Number(prodCounts.totalProducts || 0),
+                lowStockProducts: Number(prodCounts.lowStockProducts || 0),
+                outOfStockProducts: Number(prodCounts.outOfStockProducts || 0),
+                featuredProducts: Number(prodCounts.featuredProducts || 0),
+                totalCategories: Number(totalCategories || 0),
+                activeCoupons: Number(activeCoupons || 0),
+                totalUsers: Number(userCounts.totalUsers || 0),
+                totalSellers: Number(userCounts.totalSellers || 0),
+                pendingSellers: Number(userCounts.pendingSellers || 0),
+                totalRiders: Number(userCounts.totalRiders || 0),
+                newUsersThisMonth: Number(userCounts.newUsersThisMonth || 0),
+                totalOrders,
+                pendingOrders: Number(orderSummary.pendingOrders || 0),
+                confirmedOrders: Number(orderSummary.confirmedOrders || 0),
+                shippedOrders: Number(orderSummary.shippedOrders || 0),
+                deliveredOrders,
+                cancelledOrders: Number(orderSummary.cancelledOrders || 0),
+                returnedOrders: Number(orderSummary.returnedOrders || 0),
+                totalRevenue,
+                deliveredRevenue: Math.round(Number(orderSummary.deliveredRevenue || 0)),
+                todayOrders: Number(orderToday.todayOrders || 0),
+                todayRevenue: Math.round(Number(orderToday.todayRevenue || 0)),
+                avgOrderValue,
+                deliveryRate,
+            },
+            paymentSplit: {
+                codCount,
+                codRevenue: Math.round(codRevenue),
+                onlineCount,
+                onlineRevenue: Math.round(onlineRevenue),
+            },
+            monthlySeries,
+            reviews: {
+                total: revTotal,
+                avg: revAvg,
+                breakdown: {
+                    5: Number(revStats.r5 || 0),
+                    4: Number(revStats.r4 || 0),
+                    3: Number(revStats.r3 || 0),
+                    2: Number(revStats.r2 || 0),
+                    1: Number(revStats.r1 || 0),
+                },
+                recent: reviewAggArr?.[0]?.recent || [],
+            },
+            lowStockList,
+            recentOrders,
+            totalOrderPages: Math.max(1, Math.ceil(totalOrders / 8)),
+            currentYear,
+            generatedAt: now.toISOString(),
+        };
+
+        adminDashboardCache = {
+            data: payload,
+            expiresAt: Date.now() + ADMIN_DASHBOARD_CACHE_TTL_MS,
+        };
+
+        return response.status(200).json({
+            error: false,
+            success: true,
+            cached: false,
+            ...payload,
+        });
+    } catch (error) {
+        return response.status(500).json({
+            message: error.message || error,
+            error: true,
+            success: false,
+        });
+    }
 }
 
 // ─── Seller Dashboard Stats ────────────────────────────────────────────────────
@@ -1635,45 +2185,86 @@ export async function getSellerDashboardStats(request, response) {
             orderQuery = { "products.sellerId": sellerId };
         }
 
-        // 2. Count orders by status
-        const allOrders = await OrderModel.find(
-            orderQuery,
-            { order_status: 1, totalAmt: 1 }  // only fetch needed fields
-        ).lean();
+        // 2. Fast MongoDB aggregation instead of loading all order documents
+        const now = new Date();
+        const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
 
-        let totalOrders = allOrders.length;
-        let pendingOrders = 0;
-        let confirmedOrders = 0;
-        let shippedOrders = 0;
-        let deliveredOrders = 0;
-        let cancelledOrders = 0;
-        let totalEarning = 0;
-        let pendingEarning = 0;
+        const aggResult = await OrderModel.aggregate([
+            { $match: orderQuery },
+            {
+                $addFields: {
+                    _statusLower: { $toLower: { $ifNull: ["$order_status", ""] } },
+                    _amt: { $ifNull: ["$totalAmt", 0] },
+                },
+            },
+            {
+                $facet: {
+                    summary: [
+                        {
+                            $group: {
+                                _id: null,
+                                totalOrders: { $sum: 1 },
+                                pendingOrders: {
+                                    $sum: { $cond: [{ $eq: ["$_statusLower", "pending"] }, 1, 0] },
+                                },
+                                confirmedOrders: {
+                                    $sum: { $cond: [{ $in: ["$_statusLower", ["confirmed", "confirm"]] }, 1, 0] },
+                                },
+                                shippedOrders: {
+                                    $sum: { $cond: [{ $eq: ["$_statusLower", "shipped"] }, 1, 0] },
+                                },
+                                deliveredOrders: {
+                                    $sum: { $cond: [{ $eq: ["$_statusLower", "delivered"] }, 1, 0] },
+                                },
+                                cancelledOrders: {
+                                    $sum: { $cond: [{ $eq: ["$_statusLower", "cancelled"] }, 1, 0] },
+                                },
+                                totalEarning: {
+                                    $sum: { $cond: [{ $eq: ["$_statusLower", "delivered"] }, "$_amt", 0] },
+                                },
+                                pendingEarning: {
+                                    $sum: {
+                                        $cond: [
+                                            { $in: ["$_statusLower", ["confirmed", "confirm", "shipped"]] },
+                                            "$_amt",
+                                            0,
+                                        ],
+                                    },
+                                },
+                            },
+                        },
+                    ],
+                    today: [
+                        { $match: { createdAt: { $gte: startOfToday } } },
+                        {
+                            $group: {
+                                _id: null,
+                                todayOrders: { $sum: 1 },
+                                todayEarning: { $sum: "$_amt" },
+                            },
+                        },
+                    ],
+                },
+            },
+        ]);
 
-        for (const order of allOrders) {
-            const status = (order.order_status || "").toLowerCase();
-            const amt = Number(order.totalAmt || 0);
-
-            if (status === "pending") pendingOrders++;
-            if (status === "confirmed") confirmedOrders++;
-            if (status === "shipped") shippedOrders++;
-            if (status === "delivered") { deliveredOrders++; totalEarning += amt; }
-            if (status === "cancelled") cancelledOrders++;
-            if (status === "confirmed" || status === "shipped") pendingEarning += amt;
-        }
+        const summary = aggResult?.[0]?.summary?.[0] || {};
+        const today = aggResult?.[0]?.today?.[0] || {};
 
         return response.status(200).json({
             error: false,
             success: true,
             totalProducts,
-            totalOrders,
-            pendingOrders,
-            confirmedOrders,
-            shippedOrders,
-            deliveredOrders,
-            cancelledOrders,
-            totalEarning,
-            pendingEarning,
+            totalOrders: Number(summary.totalOrders || 0),
+            pendingOrders: Number(summary.pendingOrders || 0),
+            confirmedOrders: Number(summary.confirmedOrders || 0),
+            shippedOrders: Number(summary.shippedOrders || 0),
+            deliveredOrders: Number(summary.deliveredOrders || 0),
+            cancelledOrders: Number(summary.cancelledOrders || 0),
+            totalEarning: Math.round(Number(summary.totalEarning || 0)),
+            pendingEarning: Math.round(Number(summary.pendingEarning || 0)),
+            todayOrders: Number(today.todayOrders || 0),
+            todayEarning: Math.round(Number(today.todayEarning || 0)),
         });
 
     } catch (error) {

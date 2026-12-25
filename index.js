@@ -1,3 +1,4 @@
+import './config/nodePolyfills.js';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -39,6 +40,7 @@ import searchRouter from './route/search.route.js';
 import searchSettingsRouter from './route/searchSettings.route.js';
 
 const app = express();
+app.disable('x-powered-by');
 
 // Allowed origins for CORS
 const allowedOrigins = [
@@ -79,14 +81,16 @@ app.options("*", cors(corsOptions));
 
 app.use(requestContext);
 
-// Debug middleware
-app.use((req, res, next) => {
-  console.log(`[${new Date().toISOString()}] ${req.method} ${req.path}`);
-  console.log('Origin:', req.get('origin') || 'none (mobile/server)');
-  next();
-});
+// Debug middleware (dev only)
+if (process.env.NODE_ENV !== 'production') {
+  app.use((req, res, next) => {
+    console.log(`[${new Date().toISOString()}] ${req.method} ${req.path}`);
+    console.log('Origin:', req.get('origin') || 'none (mobile/server)');
+    next();
+  });
+}
 
-app.use(express.json());
+app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
 app.use(cookieParser());
 

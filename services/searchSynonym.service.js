@@ -1,5 +1,6 @@
 /**
  * Search synonym groups service — in-memory store with DB-ready pattern.
+ * Uses exact normalized token/phrase matching (never partial substring matching).
  */
 
 let synonymStore = [
@@ -8,6 +9,28 @@ let synonymStore = [
   { _id: "3", group: "biscuit", terms: ["biscuit", "cookie", "crackers"], language: "en", category: "snacks", priority: 1, isActive: true },
   { _id: "4", group: "chips", terms: ["chips", "lays", "wafer", "crisps"], language: "en", category: "snacks", priority: 1, isActive: true },
 ];
+
+const normalizeTerm = (text = "") =>
+  String(text || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+const buildQueryPhrases = (query = "") => {
+  const normalized = normalizeTerm(query);
+  if (!normalized) return new Set();
+  const phrases = new Set([normalized]);
+  const tokens = normalized.split(/[\s,./\\|+\-_]+/).filter(Boolean);
+  for (let i = 0; i < tokens.length; i++) {
+    phrases.add(tokens[i]);
+    if (i + 1 < tokens.length) {
+      phrases.add(`${tokens[i]} ${tokens[i + 1]}`);
+    }
+  }
+  return phrases;
+};
 
 export const getAllSynonymGroups = async ({ language, category } = {}) => {
   let results = synonymStore;
@@ -64,17 +87,20 @@ export const bulkImportSynonyms = async (synonyms = []) => {
   return results;
 };
 
-/** Get active synonym terms for a query — used by search engine */
+/** Get active synonym terms for a query — exact whole token/phrase match only */
 export const getActiveSynonyms = async (query = "") => {
-  const q = query.toLowerCase().trim();
+  const queryPhrases = buildQueryPhrases(query);
+  if (!queryPhrases.size) return [];
+
   const matches = [];
   for (const group of synonymStore) {
     if (!group.isActive) continue;
-    if (group.terms.some((t) => t.toLowerCase().includes(q) || q.includes(t.toLowerCase()))) {
+    const hasExactMatch = group.terms.some((t) => queryPhrases.has(normalizeTerm(t)));
+    if (hasExactMatch) {
       matches.push(...group.terms);
     }
   }
-  return [...new Set(matches)];
+  return [...new Set(matches.map(normalizeTerm).filter(Boolean))];
 };
 
 /**
@@ -90,10 +116,12 @@ export const expandSynonyms = async (query = "") => {
  * Returns the matched synonym group label or null.
  */
 export const getSynonymMatch = async (query = "") => {
-  const q = query.toLowerCase().trim();
+  const queryPhrases = buildQueryPhrases(query);
+  if (!queryPhrases.size) return null;
+
   for (const group of synonymStore) {
     if (!group.isActive) continue;
-    if (group.terms.some((t) => t.toLowerCase() === q || q.includes(t.toLowerCase()))) {
+    if (group.terms.some((t) => queryPhrases.has(normalizeTerm(t)))) {
       return group.group;
     }
   }
@@ -103,5 +131,5 @@ export const getSynonymMatch = async (query = "") => {
 export default {
   getAllSynonymGroups, getSynonymGroupById, createSynonymGroup,
   updateSynonymGroup, deleteSynonymGroup, toggleSynonymGroup,
-  bulkImportSynonyms, getActiveSynonyms,
+  bulkImportSynonyms, getActiveSynonyms, expandSynonyms, getSynonymMatch,
 };

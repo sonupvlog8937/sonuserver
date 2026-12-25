@@ -105,10 +105,13 @@ export const findNearbyMarkets = async ({ latitude, longitude, limit = 10 }) => 
       })
       .filter(Boolean)
       .sort((a, b) => a.distanceKm - b.distanceKm)
-      .slice(0, limit);
+      .slice(0, limit)
+      .map((market, index) => ({
+        ...market,
+        isNearest: index === 0,
+        etaMinutes: Math.round(market.distanceKm * 6) + 10,
+      }));
 
-    console.log(`✅ Found ${nearby.length} nearby markets for coordinates (${latitude}, ${longitude})`);
-    console.log("📍 Nearby markets:", nearby.map(m => ({ name: m.name, distance: m.distanceKm })));
     return nearby;
   } catch (error) {
     console.error("❌ Error finding nearby markets:", error);

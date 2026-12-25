@@ -19,6 +19,7 @@ import {
   productSearchSuggestions,
   getSellerProducts, getProductsBySellerPublic, getSellerDashboardStats,
   updateSponsoredProductStatus,
+  updateProductBadge,
 } from '../controllers/product.controller.js';
 import {
   patchGroceryStock,
@@ -58,7 +59,7 @@ productRouter.post('/uploadBannerImages', auth, authorizeRole(...ALL_SELLER_ROLE
 // ─── PRODUCT CRUD ─────────────────────────────────────────────────────────────
 productRouter.post('/create',               auth, authorizeRole(...ALL_SELLER_ROLES), createProduct);
 productRouter.put('/updateProduct/:id',     auth, authorizeRole(...ALL_SELLER_ROLES), updateProduct);
-productRouter.delete('/deleteMultiple',     deleteMultipleProduct);
+productRouter.delete('/deleteMultiple',     auth, authorizeRole(...ALL_SELLER_ROLES), deleteMultipleProduct);
 
 // ─── LISTING ROUTES (ALL STATIC PATHS BEFORE /:id) ───────────────────────────
 // ⚠️  CRITICAL: Static paths MUST come before /:id
@@ -84,6 +85,7 @@ productRouter.patch('/seller/grocery-stock/:id', auth, authorizeRole(...GO_MARKE
 productRouter.patch('/seller/item-availability/:id', auth, authorizeRole('RESTAURANT_SELLER'), patchRestaurantAvailability);
 productRouter.get('/store/:sellerId',        getProductsBySellerPublic);
 productRouter.patch('/sponsored/:id', auth, authorizeRole('ADMIN'), updateSponsoredProductStatus);
+productRouter.patch('/badge/:id',     auth, authorizeRole('ADMIN'), updateProductBadge);
 
 // ─── REVIEW ROUTES ────────────────────────────────────────────────────────────
 productRouter.post('/reviews/add',       auth,                        addReview);

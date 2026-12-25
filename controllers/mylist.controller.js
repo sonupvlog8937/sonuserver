@@ -1,4 +1,6 @@
+import mongoose from 'mongoose';
 import MyListModel from '../models/myList.modal.js';
+import ProductModel from '../models/product.modal.js';
 
 export const addToMyListController = async (request, response) => {
     try {
@@ -133,12 +135,47 @@ export const getMyListController = async (request, response) => {
 
         const myListItems = await MyListModel.find({
             userId:userId
-        })
+        }).lean();
 
+        const validProductIds = [
+            ...new Set(
+                myListItems
+                    .map((item) => String(item.productId || "").trim())
+                    .filter((id) => mongoose.Types.ObjectId.isValid(id))
+            )
+        ];
+
+        const liveProductMap = new Map();
+        if (validProductIds.length > 0) {
+            const objectIds = validProductIds.map((id) => new mongoose.Types.ObjectId(id));
+            const liveProducts = await ProductModel.find({
+                _id: { $in: objectIds }
+            })
+                .select("_id badge countInStock numReviews rating isSponsored")
+                .lean();
+
+            for (const p of liveProducts) {
+                liveProductMap.set(String(p._id), p);
+            }
+        }
+
+        const enrichedItems = myListItems.map((item) => {
+            const live = liveProductMap.get(String(item.productId || "").trim());
+            return {
+                ...item,
+                badge: typeof live?.badge === "string" ? live.badge.trim() : "",
+                countInStock: live?.countInStock,
+                numReviews: Number(live?.numReviews || 0),
+                isSponsored: Boolean(live?.isSponsored),
+                rating: Number(live?.rating) > 0 ? Number(live.rating) : Number(item.rating || 0)
+            };
+        });
+
+        response.set("Cache-Control", "no-store");
         return response.status(200).json({
             error:false,
             success:true,
-            data:myListItems
+            data:enrichedItems
         })
 
     } catch (error) {

@@ -92,7 +92,7 @@ export const addToCartItemController = async (request, response) => {
     const productDetails = isGoMarketSource
       ? null
       : await ProductModel.findById(productId)
-          .select("images colorOptions seller")
+          .select("images colorOptions seller countInStock")
           .populate({
             path: "seller",
             select: "storeProfile",
@@ -187,16 +187,28 @@ export const addToCartItemController = async (request, response) => {
       }
     }
 
+    const safeQty = Math.max(1, Number(quantity) || 1);
+    const safePrice = Number(price) || 0;
+    const safeSubTotal = Number.isFinite(Number(subTotal)) && Number(subTotal) > 0
+      ? Number(subTotal)
+      : safePrice * safeQty;
+    const safeRating = Number.isFinite(Number(rating)) ? Number(rating) : 0;
+    const safeCountInStock = Number.isFinite(Number(countInStock)) && Number(countInStock) >= 0
+      ? Number(countInStock)
+      : Number.isFinite(Number(productDetails?.countInStock)) && Number(productDetails.countInStock) >= 0
+        ? Number(productDetails.countInStock)
+        : 10;
+
     const cartItem = new CartProductModel({
       productTitle: productTitle,
       image: selectedImage,
-      rating: rating,
-      price: price,
+      rating: safeRating,
+      price: safePrice,
       oldPrice: oldPrice,
-      quantity: quantity,
-      subTotal: subTotal,
+      quantity: safeQty,
+      subTotal: safeSubTotal,
       productId: productId,
-      countInStock: countInStock,
+      countInStock: safeCountInStock,
       userId: userId,
       brand: brand,
       discount: discount,
@@ -260,9 +272,12 @@ export const updateCartItemQtyController = async (request, response) => {
     const { _id, qty, subTotal, size, weight, ram, color, colorCode, image } =
       request.body;
 
-    if (!_id || !qty) {
+    const nextQty = Number(qty);
+    if (!_id || !Number.isFinite(nextQty) || nextQty < 1) {
       return response.status(400).json({
-        message: "provide _id, qty",
+        message: "provide valid _id and qty (>= 1)",
+        error: true,
+        success: false,
       });
     }
 
@@ -279,12 +294,29 @@ export const updateCartItemQtyController = async (request, response) => {
       });
     }
 
+    if (existingCartItem.countInStock > 0 && nextQty > existingCartItem.countInStock) {
+      return response.status(400).json({
+        message: `Only ${existingCartItem.countInStock} left in stock`,
+        error: true,
+        success: false,
+      });
+    }
+
+    const nextSize = size !== undefined ? size : existingCartItem.size;
+    const nextRam = ram !== undefined ? ram : existingCartItem.ram;
+    const nextWeight = weight !== undefined ? weight : existingCartItem.weight;
+    const nextColor = color !== undefined ? color : existingCartItem.color;
+    const nextColorCode = colorCode !== undefined ? colorCode : existingCartItem.colorCode;
+    const safeSubTotal = Number.isFinite(Number(subTotal)) && Number(subTotal) > 0
+      ? Number(subTotal)
+      : Number(existingCartItem.price || 0) * nextQty;
+
     const productDetails = await ProductModel.findById(
       existingCartItem.productId,
     ).select("images colorOptions");
     const resolvedImage =
       image ||
-      getImageFromSelectedColor(productDetails, color, colorCode) ||
+      getImageFromSelectedColor(productDetails, nextColor, nextColorCode) ||
       existingCartItem.image;
 
     const updateCartitem = await CartProductModel.updateOne(
@@ -293,13 +325,13 @@ export const updateCartItemQtyController = async (request, response) => {
         userId: userId,
       },
       {
-        quantity: qty,
-        subTotal: subTotal,
-        size: size,
-        ram: ram,
-        weight: weight,
-        color: color,
-        colorCode: colorCode,
+        quantity: nextQty,
+        subTotal: safeSubTotal,
+        size: nextSize,
+        ram: nextRam,
+        weight: nextWeight,
+        color: nextColor,
+        colorCode: nextColorCode,
         image: resolvedImage,
       },
       { new: true },
@@ -388,11 +420,12 @@ export const deleteCartItemQtyController = async (request, response) => {
 
 export const emptyCartController = async (request, response) => {
   try {
-    const userId = request.params.id; // middlewar
+    const userId = request.userId || request.params.id;
 
     await CartProductModel.deleteMany({ userId: userId });
 
     return response.status(200).json({
+      message: "Cart cleared successfully",
       error: false,
       success: true,
     });

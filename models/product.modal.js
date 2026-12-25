@@ -4,6 +4,7 @@ const productSchema = mongoose.Schema(
   {
     name:        { type: String, required: true },
     description: { type: String, required: true },
+    coverImage:  { type: String, default: "" },
     images:      [{ type: String, required: true }],
     brand:       { type: String, default: "" },
     price:       { type: Number, default: 0 },
@@ -21,6 +22,7 @@ const productSchema = mongoose.Schema(
     numReviews:   { type: Number, default: 0 },
     isFeatured:   { type: Boolean, default: false },
     isSponsored:  { type: Boolean, default: false },
+    badge:        { type: String, enum: ["", "Best Seller", "Trending", "Zeedaddy Choice", "Sale"], default: "" },
     discount:     { type: Number, required: true },
     sale:         { type: Number, default: 0 },
     productRam:    [{ type: String, default: null }],

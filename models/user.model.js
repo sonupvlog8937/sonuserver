@@ -185,6 +185,15 @@ const userSchema = mongoose.Schema({
             type: String,
             default: ""
         },
+        // How the pin was chosen: "gps" (current location), "manual" (map pick/search) or "saved"
+        source: {
+            type: String,
+            default: ""
+        },
+        accuracy: {
+            type: Number,
+            default: null
+        },
         updatedAt: {
             type: Date,
             default: null

@@ -19,6 +19,7 @@ import {
 } from "../utils/goMarketSellerCatalog.js";
 import { normalizeSpecifications } from "../utils/productSpecs.js";
 import { rankSuggestions } from "../utils/searchSuggest.js";
+import { invalidateCatalogIndex } from "../services/search.service.js";
 import { getProductImageOptions, getBannerImageOptions } from "../utils/imageCompression.js";
 import {
   applyUserRatingFields,
@@ -32,6 +33,7 @@ import { v2 as cloudinary } from "cloudinary";
 import fs from "fs";
 import mongoose from "mongoose";
 
+const ALLOWED_PRODUCT_BADGES = new Set(["", "Best Seller", "Trending", "Zeedaddy Choice", "Sale"]);
 const SELLER_ROLES = ["SELLER", "GROCERY_SELLER", "RESTAURANT_SELLER"];
 
 // All GoMarket shop sellers (use grocery-style product management with GroceryShop model)
@@ -357,23 +359,26 @@ async function _getFilterOptions() {
 var imagesArr = [];
 export async function uploadImages(request, response) {
   try {
-    imagesArr = [];
-    const image = request.files;
+    const uploaded = [];
+    const image = request.files || [];
     const options = getProductImageOptions();
 
-    for (let i = 0; i < image?.length; i++) {
-      const img = await cloudinary.uploader.upload(
-        image[i].path,
-        options,
-        function (error, result) {
-          imagesArr.push(result.secure_url);
+    for (let i = 0; i < image.length; i++) {
+      const result = await cloudinary.uploader.upload(image[i].path, options);
+      if (result?.secure_url) {
+        uploaded.push(result.secure_url);
+      }
+      if (request.files[i]?.filename) {
+        try {
           fs.unlinkSync(`uploads/${request.files[i].filename}`);
-        },
-      );
+        } catch {}
+      }
     }
 
+    imagesArr = uploaded;
+
     return response.status(200).json({
-      images: imagesArr,
+      images: uploaded,
     });
   } catch (error) {
     return response.status(500).json({
@@ -387,23 +392,26 @@ export async function uploadImages(request, response) {
 var bannerImage = [];
 export async function uploadBannerImages(request, response) {
   try {
-    bannerImage = [];
-    const image = request.files;
+    const uploaded = [];
+    const image = request.files || [];
     const options = getBannerImageOptions();
 
-    for (let i = 0; i < image?.length; i++) {
-      const img = await cloudinary.uploader.upload(
-        image[i].path,
-        options,
-        function (error, result) {
-          bannerImage.push(result.secure_url);
+    for (let i = 0; i < image.length; i++) {
+      const result = await cloudinary.uploader.upload(image[i].path, options);
+      if (result?.secure_url) {
+        uploaded.push(result.secure_url);
+      }
+      if (request.files[i]?.filename) {
+        try {
           fs.unlinkSync(`uploads/${request.files[i].filename}`);
-        },
-      );
+        } catch {}
+      }
     }
 
+    bannerImage = uploaded;
+
     return response.status(200).json({
-      images: bannerImage,
+      images: uploaded,
     });
   } catch (error) {
     return response.status(500).json({
@@ -515,12 +523,25 @@ export async function createProduct(request, response) {
     }
 
     console.log("[DEBUG] Creating product with productOptions:", request.body.productOptions);
+
+    const coverImage = typeof request.body.coverImage === "string" ? request.body.coverImage.trim() : "";
+    const bodyImages = Array.isArray(request.body.images) ? request.body.images.filter(Boolean) : [];
+    const finalImages = bodyImages.length > 0
+      ? bodyImages
+      : (imagesArr.length > 0 ? imagesArr : (coverImage ? [coverImage] : []));
+    const finalBannerImages = Array.isArray(request.body.bannerimages)
+      ? request.body.bannerimages.filter(Boolean)
+      : bannerImage;
     
+    const incomingBadge = typeof request.body.badge === "string" ? request.body.badge.trim() : "";
+    const safeBadge = role === "ADMIN" && ALLOWED_PRODUCT_BADGES.has(incomingBadge) ? incomingBadge : "";
+
     let product = new ProductModel({
       name: request.body.name,
       description: request.body.description,
-      images: imagesArr,
-      bannerimages: bannerImage,
+      coverImage,
+      images: finalImages,
+      bannerimages: finalBannerImages,
       bannerTitleName: request.body.bannerTitleName,
       isDisplayOnHomeBanner: request.body.isDisplayOnHomeBanner,
       brand: request.body.brand,
@@ -538,6 +559,7 @@ export async function createProduct(request, response) {
       rating: 0,
       numReviews: 0,
       isFeatured: request.body.isFeatured,
+      badge: safeBadge,
       discount: request.body.discount,
       productRam: request.body.productRam,
       size: request.body.size,
@@ -562,6 +584,7 @@ export async function createProduct(request, response) {
     }
 
     imagesArr = [];
+    invalidateCatalogIndex();
 
     return response.status(200).json({
       message: "Product Created successfully",
@@ -649,9 +672,66 @@ export async function updateSponsoredProductStatus(request, response) {
       });
     }
 
+    invalidateCatalogIndex();
+
     return response.status(200).json({
       error: false,
       success: true,
+      product,
+    });
+  } catch (error) {
+    return response.status(500).json({
+      message: error.message || error,
+      error: true,
+      success: false,
+    });
+  }
+}
+
+export async function updateProductBadge(request, response) {
+  try {
+    const { id } = request.params;
+    const badge = typeof request.body?.badge === "string" ? request.body.badge.trim() : "";
+
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return response.status(400).json({
+        error: true,
+        success: false,
+        message: "Invalid product ID",
+      });
+    }
+
+    if (!ALLOWED_PRODUCT_BADGES.has(badge)) {
+      return response.status(400).json({
+        error: true,
+        success: false,
+        message: "Invalid badge value",
+      });
+    }
+
+    const product = await ProductModel.findByIdAndUpdate(
+      id,
+      { $set: { badge } },
+      { new: true, runValidators: true },
+    )
+      .select("_id badge")
+      .lean();
+
+    if (!product) {
+      return response.status(404).json({
+        error: true,
+        success: false,
+        message: "Product not found",
+      });
+    }
+
+    _cacheDel(id);
+    invalidateCatalogIndex();
+
+    return response.status(200).json({
+      error: false,
+      success: true,
+      message: badge ? `Badge updated to ${badge}` : "Badge removed",
       product,
     });
   } catch (error) {
@@ -1073,21 +1153,37 @@ export async function getProductsBySellerPublic(request, response) {
     if (catId) query.catId = catId;
 
     if (search) {
-      const escapedSearch = search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const searchRegex = new RegExp(escapedSearch, "i");
-      query.$or = [
-        { name: searchRegex },
-        { brand: searchRegex },
-        { description: searchRegex },
-        { catName: searchRegex },
-        { subCat: searchRegex },
-        { thirdsubCat: searchRegex },
-        { title: searchRegex },
-        { searchKeywords: searchRegex },
-        { seoDescription: searchRegex },
-        { attributes: searchRegex },
-        { productType: searchRegex },
-      ];
+      const tokens = search
+        .split(/\s+/)
+        .map((t) => t.trim())
+        .filter(Boolean)
+        .slice(0, 6);
+
+      const tokenClauses = tokens.map((tok) => {
+        const escaped = tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const rx = new RegExp(escaped, "i");
+        return {
+          $or: [
+            { name: rx },
+            { brand: rx },
+            { description: rx },
+            { catName: rx },
+            { subCat: rx },
+            { thirdsubCat: rx },
+            { title: rx },
+            { searchKeywords: rx },
+            { seoDescription: rx },
+            { attributes: rx },
+            { productType: rx },
+          ],
+        };
+      });
+
+      if (tokenClauses.length === 1) {
+        query.$or = tokenClauses[0].$or;
+      } else if (tokenClauses.length > 1) {
+        query.$and = [...(query.$and || []), ...tokenClauses];
+      }
     }
 
     if (minPrice > 0 || maxPrice > 0) {
@@ -1121,6 +1217,11 @@ export async function getProductsBySellerPublic(request, response) {
     };
     const sortOption = sortMap[sortBy] || sortMap.latest;
 
+    // Mongoose aggregate does NOT auto-cast string sellerId to ObjectId
+    const sellerMatch = mongoose.Types.ObjectId.isValid(sellerId)
+      ? { $in: [String(sellerId), new mongoose.Types.ObjectId(sellerId)] }
+      : String(sellerId);
+
     // Run all queries in parallel
     const [products, total, categoryFacets, filterOptionsRaw] = await Promise.all([
       ProductModel.find(query)
@@ -1130,13 +1231,13 @@ export async function getProductsBySellerPublic(request, response) {
         .limit(limit).lean(),
       ProductModel.countDocuments(query),
       ProductModel.aggregate([
-        { $match: { seller: sellerId } },
+        { $match: { seller: sellerMatch } },
         { $group: { _id: "$catId", name: { $first: "$catName" }, total: { $sum: 1 } } },
         { $sort: { total: -1 } },
       ]),
       // filterOptions always from ALL seller products (not filtered) so options stay stable
       ProductModel.find({ seller: sellerId })
-        .select("brand size productWeight productRam colorOptions.name discount countInStock rating")
+        .select("brand size productWeight productRam colorOptions.name discount countInStock rating price catId catName")
         .lean(),
     ]);
 
@@ -1154,23 +1255,77 @@ export async function getProductsBySellerPublic(request, response) {
       hasOutOfStock: filterOptionsRaw.some(i => (i?.countInStock || 0) <= 0),
     };
 
-    // Rating stats
-    const ratingList = filterOptionsRaw.map(i => Number(i?.rating) || 0).filter(r => r > 0);
-    const ratingStats = {
-      avg: ratingList.length ? parseFloat((ratingList.reduce((s, r) => s + r, 0) / ratingList.length).toFixed(1)) : 0,
-      totalReviews: ratingList.length,
-      breakdown: ratingList.reduce((acc, r) => {
-        const key = Math.round(r);
-        acc[key] = (acc[key] || 0) + 1;
-        return acc;
-      }, {}),
-    };
+    const totalStoreProducts = filterOptionsRaw.length;
+    const inStockCount = filterOptionsRaw.filter(i => Number(i?.countInStock || 0) > 0).length;
+    const saleCount = filterOptionsRaw.filter(i => Number(i?.discount || 0) > 0).length;
+    const positivePrices = filterOptionsRaw.map(i => Number(i?.price || 0)).filter(p => Number.isFinite(p) && p > 0);
+    const priceBounds = positivePrices.length
+      ? { min: Math.floor(Math.min(...positivePrices)), max: Math.ceil(Math.max(...positivePrices)) }
+      : { min: 0, max: 0 };
+
+    // Real rating stats from ReviewModel across all products of this seller (fallback to product rating field)
+    let ratingStats = { avg: 0, totalReviews: 0, breakdown: {} };
+    const sellerProductIds = filterOptionsRaw.map((p) => String(p._id)).filter(Boolean);
+    if (sellerProductIds.length > 0) {
+      const safeRating = {
+        $convert: { input: "$rating", to: "double", onError: 0, onNull: 0 },
+      };
+      const reviewAgg = await ReviewModel.aggregate([
+        {
+          $match: {
+            productId: { $in: sellerProductIds },
+            $or: [
+              { targetType: "product" },
+              { targetType: { $exists: false } },
+              { targetType: "" },
+              { targetType: null },
+            ],
+          },
+        },
+        {
+          $group: {
+            _id: null,
+            sum: { $sum: safeRating },
+            count: { $sum: 1 },
+            s1: { $sum: { $cond: [{ $eq: [{ $round: [safeRating] }, 1] }, 1, 0] } },
+            s2: { $sum: { $cond: [{ $eq: [{ $round: [safeRating] }, 2] }, 1, 0] } },
+            s3: { $sum: { $cond: [{ $eq: [{ $round: [safeRating] }, 3] }, 1, 0] } },
+            s4: { $sum: { $cond: [{ $eq: [{ $round: [safeRating] }, 4] }, 1, 0] } },
+            s5: { $sum: { $cond: [{ $eq: [{ $round: [safeRating] }, 5] }, 1, 0] } },
+          },
+        },
+      ]);
+
+      const agg = reviewAgg?.[0];
+      if (agg && agg.count > 0) {
+        ratingStats = {
+          avg: parseFloat((agg.sum / agg.count).toFixed(1)),
+          totalReviews: agg.count,
+          breakdown: { 1: agg.s1, 2: agg.s2, 3: agg.s3, 4: agg.s4, 5: agg.s5 },
+        };
+      } else {
+        const ratingList = filterOptionsRaw.map(i => Number(i?.rating) || 0).filter(r => r > 0);
+        ratingStats = {
+          avg: ratingList.length ? parseFloat((ratingList.reduce((s, r) => s + r, 0) / ratingList.length).toFixed(1)) : 0,
+          totalReviews: ratingList.length,
+          breakdown: ratingList.reduce((acc, r) => {
+            const key = Math.round(r);
+            acc[key] = (acc[key] || 0) + 1;
+            return acc;
+          }, {}),
+        };
+      }
+    }
 
     return response.status(200).json({
       error: false,
       success: true,
       products: applyUserRatingFieldsList(products),
       total,
+      totalStoreProducts,
+      inStockCount,
+      saleCount,
+      priceBounds,
       page,
       limit,
       totalPages: Math.ceil(total / limit),
@@ -1402,6 +1557,7 @@ export async function deleteProduct(request, response) {
     return response.status(404).json({ message: "Product not deleted!", success: false, error: true });
   }
   _cacheDel(request.params.id); // ✅ FIX: cache invalidate
+  invalidateCatalogIndex();
   return response.status(200).json({ success: true, error: false, message: "Product Deleted!" });
 }
 
@@ -1451,6 +1607,7 @@ export async function deleteMultipleProduct(request, response) {
   }
   try {
     await ProductModel.deleteMany({ _id: { $in: ids } });
+    invalidateCatalogIndex();
     return response.status(200).json({ message: "Product delete successfully", error: false, success: true });
   } catch (error) {
     return response.status(500).json({ message: error.message || error, error: true, success: false });
@@ -1673,11 +1830,22 @@ export async function updateProduct(request, response) {
     if (isSellerRole(request.currentUser?.role) && existingProduct.seller?.toString() !== request.userId) {
       return response.status(403).json({ error: true, success: false, message: "You can update only your products" });
     }
+    const incomingBadge = typeof request.body.badge === "string" ? request.body.badge.trim() : "";
+    const nextBadge =
+      request.currentUser?.role === "ADMIN" &&
+      request.body.badge !== undefined &&
+      ALLOWED_PRODUCT_BADGES.has(incomingBadge)
+        ? incomingBadge
+        : existingProduct.badge;
+
     const product = await ProductModel.findByIdAndUpdate(
       request.params.id,
       {
         name: request.body.name,
         description: request.body.description,
+        coverImage: request.body.coverImage !== undefined
+          ? String(request.body.coverImage || "").trim()
+          : existingProduct.coverImage,
         bannerimages: request.body.bannerimages,
         bannerTitleName: request.body.bannerTitleName,
         isDisplayOnHomeBanner: request.body.isDisplayOnHomeBanner,
@@ -1695,6 +1863,7 @@ export async function updateProduct(request, response) {
         thirdsubCatId: request.body.thirdsubCatId,
         countInStock: request.body.countInStock,
         isFeatured: request.body.isFeatured,
+        badge: nextBadge,
         discount: request.body.discount,
         productRam: request.body.productRam,
         size: request.body.size,
@@ -1712,6 +1881,7 @@ export async function updateProduct(request, response) {
     }
     _cacheDel(request.params.id); // ✅ FIX: update ke baad cache clear
     _filterOptionsCache = null;   // ✅ FIX: filter options refresh
+    invalidateCatalogIndex();
     imagesArr = [];
     return response.status(200).json({ message: "The product is updated", error: false, success: true });
   } catch (error) {
@@ -2146,7 +2316,7 @@ export async function getProductSizeById(request, response) {
 
 export async function filters(request, response) {
   const {
-    catId, subCatId, thirdsubCatId, minPrice, maxPrice, rating,
+    catId, subCatId, thirdsubCatId, minPrice, maxPrice, rating, ratingBands,
     colors, page, limit, brands, sizes, productTypes, priceRanges,
     saleOnly, stockStatus, discountRanges, weights, ramOptions, sortType, query,
   } = request.body;
@@ -2155,8 +2325,21 @@ export async function filters(request, response) {
   if (catId?.length)         filterQuery.catId         = { $in: catId };
   if (subCatId?.length)      filterQuery.subCatId      = { $in: subCatId };
   if (thirdsubCatId?.length) filterQuery.thirdsubCatId = { $in: thirdsubCatId };
-  if (minPrice || maxPrice)  filterQuery.price         = { $gte: +minPrice || 0, $lte: +maxPrice || Infinity };
+  if ((minPrice !== undefined && minPrice !== null && minPrice !== "" && Number(minPrice) > 0) || (maxPrice !== undefined && maxPrice !== null && maxPrice !== "" && Number(maxPrice) > 0 && Number(maxPrice) < 60000)) {
+    filterQuery.price = {
+      ...(Number(minPrice) > 0 ? { $gte: Number(minPrice) } : {}),
+      ...(Number(maxPrice) > 0 && Number(maxPrice) < 60000 ? { $lte: Number(maxPrice) } : {}),
+    };
+  }
   if (rating?.length)        filterQuery.rating        = { $in: rating };
+  if (ratingBands?.length) {
+    const nums = ratingBands
+      .map((rb) => (typeof rb === "object" && rb !== null ? Number(rb.min ?? rb.value) : Number(rb)))
+      .filter((n) => Number.isFinite(n) && n > 0);
+    if (nums.length) {
+      filterQuery.rating = { $gte: Math.min(...nums) };
+    }
+  }
   if (colors?.length)        filterQuery["colorOptions.name"] = { $in: colors };
   if (brands?.length)        filterQuery.brand         = { $in: brands };
   if (sizes?.length)         filterQuery.size          = { $in: sizes };
@@ -2189,8 +2372,11 @@ export async function filters(request, response) {
 
   const sortConfig = {
     bestSeller: { sale: -1, rating: -1, createdAt: -1, _id: -1 },
+    bestseller: { sale: -1, rating: -1, createdAt: -1, _id: -1 },
+    relevance:  { sale: -1, rating: -1, createdAt: -1, _id: -1 },
     latest:     { createdAt: -1, _id: -1 },
     popular:    { rating: -1, sale: -1, _id: -1 },
+    rating:     { rating: -1, sale: -1, _id: -1 },
     featured:   { isFeatured: -1, sale: -1, _id: -1 },
     priceAsc:   { price: 1, _id: 1 },
     priceDesc:  { price: -1, _id: -1 },
@@ -2622,10 +2808,19 @@ export async function getProductReviews(request, response) {
       return response.status(400).json({ error: true, message: "productId is required" });
     }
 
-    const sortMap = { NEWEST: { createdAt:-1 }, OLDEST: { createdAt:1 }, HIGHEST: { rating:-1 }, LOWEST: { rating:1 } };
-    const sortObj = sortMap[sort] || sortMap.NEWEST;
+    const sortMap = {
+      NEWEST: { createdAt: -1 },
+      OLDEST: { createdAt: 1 },
+      HIGHEST: { rating: -1, createdAt: -1 },
+      LOWEST: { rating: 1, createdAt: -1 },
+    };
+    const sortObj = sortMap[String(sort).toUpperCase()] || sortMap.NEWEST;
 
-    const reviewFilter = {
+    const safeRating = {
+      $convert: { input: "$rating", to: "double", onError: 0, onNull: 0 },
+    };
+
+    const baseFilter = {
       productId: String(productId),
       $or: [
         { targetType: "product" },
@@ -2635,30 +2830,57 @@ export async function getProductReviews(request, response) {
       ],
     };
 
-    // ✅ FIX: 3 kaam ek saath — countDocuments + paginated find + stats aggregation
-    const [total, reviews, statsAgg] = await Promise.all([
-      ReviewModel.countDocuments(reviewFilter),
-      ReviewModel.find(reviewFilter).sort(sortObj).skip((page-1)*limit).limit(limit).lean(),
+    const andConditions = [baseFilter];
+    const ratingNum = parseInt(request.query.rating, 10);
+    if (Number.isInteger(ratingNum) && ratingNum >= 1 && ratingNum <= 5) {
+      andConditions.push({
+        $expr: { $eq: [{ $round: [safeRating] }, ratingNum] },
+      });
+    }
+
+    const searchRaw = String(request.query.search || "").trim().slice(0, 80);
+    if (searchRaw) {
+      const escaped = searchRaw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const rx = new RegExp(escaped, "i");
+      andConditions.push({ $or: [{ review: rx }, { userName: rx }] });
+    }
+
+    const listFilter = andConditions.length === 1 ? baseFilter : { $and: andConditions };
+
+    // ✅ FIX: 3 kaam ek saath — filtered count + paginated find + full stats aggregation
+    const [filteredTotal, reviews, statsAgg] = await Promise.all([
+      ReviewModel.countDocuments(listFilter),
+      ReviewModel.find(listFilter).sort(sortObj).skip((page - 1) * limit).limit(limit).lean(),
       ReviewModel.aggregate([
-        { $match: reviewFilter },
+        { $match: baseFilter },
         { $group: {
-          _id: null, sum: { $sum: { $toDouble: "$rating" } }, count: { $sum: 1 },
-          s1: { $sum: { $cond: [{ $eq: [{ $round:[{$toDouble:"$rating"}] },1] },1,0] } },
-          s2: { $sum: { $cond: [{ $eq: [{ $round:[{$toDouble:"$rating"}] },2] },1,0] } },
-          s3: { $sum: { $cond: [{ $eq: [{ $round:[{$toDouble:"$rating"}] },3] },1,0] } },
-          s4: { $sum: { $cond: [{ $eq: [{ $round:[{$toDouble:"$rating"}] },4] },1,0] } },
-          s5: { $sum: { $cond: [{ $eq: [{ $round:[{$toDouble:"$rating"}] },5] },1,0] } },
+          _id: null, sum: { $sum: safeRating }, count: { $sum: 1 },
+          s1: { $sum: { $cond: [{ $eq: [{ $round: [safeRating] }, 1] }, 1, 0] } },
+          s2: { $sum: { $cond: [{ $eq: [{ $round: [safeRating] }, 2] }, 1, 0] } },
+          s3: { $sum: { $cond: [{ $eq: [{ $round: [safeRating] }, 3] }, 1, 0] } },
+          s4: { $sum: { $cond: [{ $eq: [{ $round: [safeRating] }, 4] }, 1, 0] } },
+          s5: { $sum: { $cond: [{ $eq: [{ $round: [safeRating] }, 5] }, 1, 0] } },
         }},
       ]),
     ]);
 
-    const s = statsAgg[0] || { sum:0, count:0, s1:0, s2:0, s3:0, s4:0, s5:0 };
+    const s = statsAgg[0] || { sum: 0, count: 0, s1: 0, s2: 0, s3: 0, s4: 0, s5: 0 };
+    const total      = s.count;
     const avgRating  = s.count > 0 ? (s.sum / s.count).toFixed(1) : "0.0";
     const breakdown  = { "1": s.s1, "2": s.s2, "3": s.s3, "4": s.s4, "5": s.s5 };
 
     return response.status(200).json({
-      error: false, success: true, reviews, total, avgRating, breakdown,
-      page, limit, totalPages: Math.ceil(total / limit), hasMore: page * limit < total,
+      error: false,
+      success: true,
+      reviews,
+      total,
+      filteredTotal,
+      avgRating,
+      breakdown,
+      page,
+      limit,
+      totalPages: Math.ceil(filteredTotal / limit) || 1,
+      hasMore: page * limit < filteredTotal,
     });
   } catch (error) {
     return response.status(500).json({ error: true, message: error.message || error });

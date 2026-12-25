@@ -308,28 +308,34 @@ export const searchMarkets = async (req, res) => {
 export const nearbyMarkets = async (req, res) => {
   try {
     const { latitude, longitude, limit } = req.query;
-    
-    console.log("📍 nearbyMarkets API called with params:", { latitude, longitude, limit });
-    
+
     // Validate coordinates
-    if (latitude === undefined || latitude === null || longitude === undefined || longitude === null) {
-      console.warn("⚠️ Missing latitude or longitude");
+    if (latitude === undefined || latitude === null || latitude === "" || longitude === undefined || longitude === null || longitude === "") {
       return sendError(res, "Latitude and longitude are required", 400);
     }
 
     const lat = Number(latitude);
     const lng = Number(longitude);
 
-    if (isNaN(lat) || isNaN(lng)) {
-      console.warn("⚠️ Invalid coordinates (NaN):", { latitude, longitude });
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
       return sendError(res, "Invalid coordinates provided", 400);
     }
 
-    console.log(`📍 Valid coordinates received: (${lat}, ${lng})`);
-    const data = await findNearbyMarkets({ latitude: lat, longitude: lng, limit: Number(limit || 10) });
-    
-    console.log(`✅ Nearby markets API - Found ${data.length} markets for (${lat}, ${lng})`);
-    ok(res, { data });
+    const safeLimit = Math.min(Math.max(parseInt(limit || "10", 10) || 10, 1), 30);
+    const data = await findNearbyMarkets({ latitude: lat, longitude: lng, limit: safeLimit });
+    const serviceRadiusKm = Number(process.env.GO_MARKET_SERVICE_RADIUS_KM || 30);
+    const nearest = data[0] || null;
+
+    ok(res, {
+      data,
+      meta: {
+        nearestMarketId: nearest?._id || null,
+        nearestDistanceKm: nearest?.distanceKm ?? null,
+        serviceRadiusKm,
+        inServiceArea: nearest ? nearest.distanceKm <= serviceRadiusKm : false,
+        coordinates: { latitude: lat, longitude: lng },
+      },
+    });
   } catch (error) {
     console.error("❌ Error in nearbyMarkets API:", error);
     sendError(res, error);
@@ -359,17 +365,59 @@ export const getGroceryShopDetail = async (req, res) => {
     if (!isObjectId(req.params.id)) return sendError(res, "Invalid shop id", 400);
     const shopDoc = await GroceryShop.findById(req.params.id).populate("marketId ownerId").lean();
     if (!shopDoc) return sendError(res, "Grocery shop not found", 404);
-    const { enrichOutletWithReviews, OUTLET_TARGET } = await import("../services/goMarketReview.service.js");
+    const { enrichOutletWithReviews, combineReviewStats, OUTLET_TARGET } = await import("../services/goMarketReview.service.js");
     const baseUrl = apiBaseFromRequest(req);
-    const shopRaw = await enrichOutletWithReviews(shopDoc, OUTLET_TARGET.GROCERY, req.userId);
+    const [shopRaw, products] = await Promise.all([
+      enrichOutletWithReviews(shopDoc, OUTLET_TARGET.GROCERY, req.userId),
+      GroceryProduct.find({ shopId: req.params.id }).lean(),
+    ]);
+    const prodIds = products.map((p) => String(p._id));
+    let productStats = { rating: 0, reviewCount: 0, ratingSum: 0 };
+    if (prodIds.length > 0) {
+      const ratingAgg = await ReviewModel.aggregate([
+        {
+          $match: {
+            productId: { $in: prodIds },
+            $or: [
+              { targetType: "product" },
+              { targetType: { $exists: false } },
+              { targetType: "" },
+              { targetType: null },
+            ],
+          },
+        },
+        {
+          $addFields: {
+            _rNum: { $convert: { input: "$rating", to: "double", onError: 0, onNull: 0 } },
+          },
+        },
+        {
+          $group: {
+            _id: null,
+            ratingSum: { $sum: "$_rNum" },
+            reviewCount: { $sum: 1 },
+          },
+        },
+      ]);
+      if (ratingAgg.length > 0) {
+        const count = Number(ratingAgg[0].reviewCount || 0);
+        const sum = Number(ratingAgg[0].ratingSum || 0);
+        productStats = {
+          rating: count > 0 ? Number((sum / count).toFixed(1)) : 0,
+          reviewCount: count,
+          ratingSum: sum,
+        };
+      }
+    }
+    const combined = combineReviewStats(shopRaw, productStats);
     const shop = {
       ...shopRaw,
+      ...combined,
       shopBanner: shopRaw.shopBanner?.trim() ? resolveMediaUrl(shopRaw.shopBanner, baseUrl) : GROCERY_BANNER_FALLBACK,
       shopLogo: shopRaw.shopLogo?.trim() ? resolveMediaUrl(shopRaw.shopLogo, baseUrl) : LOGO_FALLBACK,
       _requestId: `shop-${req.params.id}-${Date.now()}`, // Unique identifier for this request
       _fetchedAt: new Date().toISOString(),
     };
-    const products = await GroceryProduct.find({ shopId: req.params.id }).lean();
     ok(res, { data: { shop, products }, _requestTimestamp: Date.now() });
   } catch (error) { sendError(res, error); }
 };
@@ -384,34 +432,63 @@ export const getRestaurantDetail = async (req, res) => {
     if (!isObjectId(req.params.id)) return sendError(res, "Invalid restaurant id", 400);
     const restaurantDoc = await Restaurant.findById(req.params.id).populate("marketId ownerId").lean();
     if (!restaurantDoc) return sendError(res, "Restaurant not found", 404);
-    const { enrichOutletWithReviews, OUTLET_TARGET } = await import("../services/goMarketReview.service.js");
+    const { enrichOutletWithReviews, combineReviewStats, OUTLET_TARGET } = await import("../services/goMarketReview.service.js");
     const baseUrl = apiBaseFromRequest(req);
-    const restaurantRaw = await enrichOutletWithReviews(restaurantDoc, OUTLET_TARGET.RESTAURANT, req.userId);
+    const [restaurantRaw, menus, items] = await Promise.all([
+      enrichOutletWithReviews(restaurantDoc, OUTLET_TARGET.RESTAURANT, req.userId),
+      RestaurantMenu.find({ restaurantId: req.params.id }).lean(),
+      RestaurantItem.find({ restaurantId: req.params.id }).lean(),
+    ]);
+
+    const itemIds = items.map((i) => String(i._id));
+    let productStats = { rating: 0, reviewCount: 0, ratingSum: 0 };
+    if (itemIds.length > 0) {
+      const ratingAgg = await ReviewModel.aggregate([
+        {
+          $match: {
+            productId: { $in: itemIds },
+            $or: [
+              { targetType: "product" },
+              { targetType: { $exists: false } },
+              { targetType: "" },
+              { targetType: null },
+            ],
+          },
+        },
+        {
+          $addFields: {
+            _rNum: { $convert: { input: "$rating", to: "double", onError: 0, onNull: 0 } },
+          },
+        },
+        {
+          $group: {
+            _id: null,
+            ratingSum: { $sum: "$_rNum" },
+            reviewCount: { $sum: 1 },
+          },
+        },
+      ]);
+      if (ratingAgg.length > 0) {
+        const count = Number(ratingAgg[0].reviewCount || 0);
+        const sum = Number(ratingAgg[0].ratingSum || 0);
+        productStats = {
+          rating: count > 0 ? Number((sum / count).toFixed(1)) : 0,
+          reviewCount: count,
+          ratingSum: sum,
+        };
+      }
+    }
+    const combined = combineReviewStats(restaurantRaw, productStats);
     const restaurant = {
       ...restaurantRaw,
+      ...combined,
+      totalItems: items.length,
+      totalMenus: menus.length,
       restaurantBanner: restaurantRaw.restaurantBanner?.trim() ? resolveMediaUrl(restaurantRaw.restaurantBanner, baseUrl) : RESTAURANT_BANNER_FALLBACK,
       restaurantLogo: restaurantRaw.restaurantLogo?.trim() ? resolveMediaUrl(restaurantRaw.restaurantLogo, baseUrl) : LOGO_FALLBACK,
       _requestId: `restaurant-${req.params.id}-${Date.now()}`, // Unique identifier for this request
       _fetchedAt: new Date().toISOString(),
     };
-    const [menus, items] = await Promise.all([RestaurantMenu.find({ restaurantId: req.params.id }).lean(), RestaurantItem.find({ restaurantId: req.params.id }).lean()]);
-    
-    // Add totalItems and totalMenus counts to restaurant object
-    restaurant.totalItems = items.length;
-    restaurant.totalMenus = menus.length;
-    
-    // Get product rating stats from reviews
-    const itemIds = items.map((i) => String(i._id));
-    if (itemIds.length > 0) {
-      const ratingAgg = await ReviewModel.aggregate([
-        { $match: { productId: { $in: itemIds } } },
-        { $group: { _id: null, averageRating: { $avg: { $toDouble: "$rating" } }, reviewCount: { $sum: 1 } } },
-      ]);
-      if (ratingAgg.length > 0) {
-        restaurant.rating = ratingAgg[0].averageRating ? Number(ratingAgg[0].averageRating.toFixed(1)) : 0;
-        restaurant.totalReviews = ratingAgg[0].reviewCount || 0;
-      }
-    }
     
     ok(res, { data: { restaurant, menus, items }, _requestTimestamp: Date.now() });
   } catch (error) { sendError(res, error); }
@@ -492,10 +569,8 @@ export const unfollowRestaurant = async (req, res) => {
 export const setPreferredMarket = async (req, res) => {
   try {
     const userId = req.userId;
-    const { marketId, location, address, forceLocationUpdate = false } = req.body;
-    
-    console.log("📍 setPreferredMarket called with:", { marketId, location, address, forceLocationUpdate });
-    
+    const { marketId, location, address, forceLocationUpdate = false, source, accuracy } = req.body;
+
     if (!userId) return sendError(res, "Login required", 401);
     if (!marketId || !isObjectId(marketId)) return sendError(res, "Valid marketId is required", 400);
     
@@ -515,17 +590,23 @@ export const setPreferredMarket = async (req, res) => {
     
     // Validate and save location in GeoJSON format. Once saved, keep it stable until the
     // user explicitly comes from Update Location and confirms Use current location again.
-    if (location && (!hasSavedLocation || forceLocationUpdate) && Number.isFinite(Number(location?.lat)) && Number.isFinite(Number(location?.lng))) {
-      const lat = Number(location.lat);
-      const lng = Number(location.lng);
-      
-      console.log("✅ Valid location coordinates:", { lat, lng });
-      console.log("📝 Saving in GeoJSON format: [lng, lat] =", [lng, lat]);
-      
+    const locLat = Number(location?.lat);
+    const locLng = Number(location?.lng);
+    const locationInRange = Number.isFinite(locLat) && Number.isFinite(locLng)
+      && Math.abs(locLat) <= 90 && Math.abs(locLng) <= 180
+      && !(locLat === 0 && locLng === 0);
+
+    if (location && (!hasSavedLocation || forceLocationUpdate) && locationInRange) {
+      const lat = locLat;
+      const lng = locLng;
+      const accuracyNum = Number(accuracy);
+
       update.goMarketLocation = {
         type: "Point",
         coordinates: [lng, lat], // GeoJSON format: [longitude, latitude]
-        address: String(address || `Location: ${lat.toFixed(6)}, ${lng.toFixed(6)}`),
+        address: String(address || `Location: ${lat.toFixed(6)}, ${lng.toFixed(6)}`).slice(0, 300),
+        source: ["gps", "manual", "saved"].includes(source) ? source : "",
+        accuracy: Number.isFinite(accuracyNum) && accuracyNum >= 0 ? Math.round(accuracyNum) : null,
         updatedAt: new Date(),
       };
      } else if (location && hasSavedLocation && !forceLocationUpdate) {
@@ -542,8 +623,6 @@ export const setPreferredMarket = async (req, res) => {
     ).select("preferredMarketId goMarketLocation");
     
     if (!user) return sendError(res, "User not found", 404);
-    
-    console.log("💾 Saved goMarketLocation:", user?.goMarketLocation);
     
     ok(res, { message: "Preferred market saved", data: { preferredMarketId: marketId, goMarketLocation: user?.goMarketLocation || null } });
   } catch (error) {

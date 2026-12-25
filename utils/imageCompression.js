@@ -19,7 +19,7 @@ export const getProductImageOptions = () => ({
       width: 1200,               // Max width 1200px
       height: 1200,              // Max height 1200px
       crop: 'limit',             // Only resize if larger
-      quality: 85,               // 85% quality (good balance)
+      quality: 78,               // 78% quality (keeps compact 100-200KB uploads lean)
       format: 'jpg'              // Convert to JPG
     }
   ]
