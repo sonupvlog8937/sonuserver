@@ -1,10 +1,19 @@
 import AddressModel from "../models/address.model.js";
 import UserModel from "../models/user.model.js";
 
+const VALID_ADDRESS_TYPES = ["Home", "Work", "Office", "Other"];
+const normalizeAddressType = (value) => {
+    const raw = String(value || "").trim().toLowerCase();
+    const matched = VALID_ADDRESS_TYPES.find((t) => t.toLowerCase() === raw);
+    return matched || "Home";
+};
+
 export const addAddressController = async (request, response) => {
 
     try {
         const { address_line1, city, state, pincode, country, mobile, userId, landmark, addressType, latitude, longitude } = request.body;
+        const resolvedUserId = request.userId || userId;
+        const normalizedAddressType = normalizeAddressType(addressType);
 
 
         // if (!address_line1 || city || state || pincode || country || mobile || userId) {
@@ -17,13 +26,23 @@ export const addAddressController = async (request, response) => {
 
 
         const address = new AddressModel({
-            address_line1, city, state, pincode, country, mobile, userId, landmark, addressType, latitude, longitude
+            address_line1,
+            city,
+            state,
+            pincode,
+            country,
+            mobile,
+            userId: resolvedUserId,
+            landmark,
+            addressType: normalizedAddressType,
+            latitude,
+            longitude,
         })
 
         const savedAddress = await address.save();
 
-        const updateCartUser = await UserModel.updateOne({ _id: userId }, {
-            $push: {
+        await UserModel.updateOne({ _id: resolvedUserId }, {
+            $addToSet: {
                 address_details: savedAddress?._id
             }
         })
@@ -55,7 +74,7 @@ export const getAddressController = async (request, response) => {
         const address = await AddressModel.find({ userId: request?.query?.userId });
 
         if (!address) {
-            return response.status({
+            return response.status(404).json({
                 error: true,
                 success: false,
                 message: "address not found"
@@ -63,13 +82,6 @@ export const getAddressController = async (request, response) => {
         }
 
         else {
-
-            const updateUser = await UserModel.updateOne({ _id: request?.query?.userId }, {
-                $push: {
-                    address: address?._id
-                }
-            })
-            
             return response.status(200).json({
                 error: false,
                 success: true,
@@ -110,6 +122,11 @@ export const deleteAddressController = async (request, response) => {
                 success:false
             })
           }
+
+          await UserModel.updateOne(
+            { _id: userId },
+            { $pull: { address_details: _id } }
+          )
           
 
           return response.json({
@@ -170,6 +187,7 @@ export async function editAddress(request, response) {
         const id  = request.params.id;
 
         const { address_line1, city, state, pincode, country, mobile, userId, landmark, addressType, latitude, longitude } = request.body;
+        const normalizedAddressType = normalizeAddressType(addressType);
 
 
         const address = await AddressModel.findByIdAndUpdate(
@@ -182,12 +200,20 @@ export async function editAddress(request, response) {
                 country: country,
                 mobile: mobile,
                 landmark: landmark,
-                addressType: addressType,
+                addressType: normalizedAddressType,
                 latitude: latitude,
                 longitude: longitude
             },
-            { new: true }
+            { new: true, runValidators: true }
         )
+
+        if (!address) {
+            return response.status(404).json({
+                message: "Address not found",
+                error: true,
+                success: false
+            })
+        }
 
         return response.json({
             message: "Address Updated successfully",

@@ -36,7 +36,8 @@ const addressSchema = mongoose.Schema({
     },
     addressType: {
         type: String,
-        enum: ["Home", "Office",],
+        enum: ["Home", "Work", "Office", "Other"],
+        default: "Home",
     },
     userId : {
         type : String,
